@@ -126,7 +126,7 @@ class LLM:
                                  f"use up to {estimate} more")
 
     def _request(self, model: str, system: str, prompt: str, schema: type[BaseModel] | None,
-                 cache_system: bool, max_tokens: int) -> dict:
+                 cache_system: bool, max_tokens: int, effort: str | None = None) -> dict:
         system_block: dict = {"type": "text", "text": system}
         if cache_system:
             system_block["cache_control"] = {"type": "ephemeral"}
@@ -136,10 +136,15 @@ class LLM:
             "system": [system_block],
             "messages": [{"role": "user", "content": prompt}],
         }
+        output_config: dict = {}
         if schema is not None:
             import anthropic
-            request["output_config"] = {"format": {
-                "type": "json_schema", "schema": anthropic.transform_schema(schema)}}
+            output_config["format"] = {"type": "json_schema",
+                                       "schema": anthropic.transform_schema(schema)}
+        if effort is not None:
+            output_config["effort"] = effort
+        if output_config:
+            request["output_config"] = output_config
         if model in FALLBACK_MODELS:
             request["betas"] = [FALLBACK_BETA]
             request["fallbacks"] = "default"
@@ -165,14 +170,16 @@ class LLM:
             raise LLMError("Couldn't reach the Claude API (network).") from None
 
     def call(self, agent: str, system: str, prompt: str, schema: type[T] | None = None,
-             cache_system: bool = True, max_tokens: int = DEFAULT_MAX_TOKENS) -> str | T:
+             cache_system: bool = True, max_tokens: int = DEFAULT_MAX_TOKENS,
+             effort: str | None = None) -> str | T:
+        """`effort` (low/medium/high/xhigh/max) trades thinking depth for tokens; None = model default."""
         model = self.model_for(agent)
         attempts = 2 if schema is not None else 1
         problem = ""
         for _ in range(attempts):
             self._check_budget(agent, system, prompt, max_tokens)
             response = self._send(self._request(model, system, prompt, schema, cache_system,
-                                                max_tokens))
+                                                max_tokens, effort))
             usage = _usage(response)
             self.last_usage = usage
             self._store.log_llm_call(agent, usage.model or model, usage.input_tokens,

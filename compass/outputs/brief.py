@@ -96,16 +96,34 @@ def _change_line(c: Change, data: BriefData) -> str:
 
 # --- template --------------------------------------------------------------------------------
 
-def render_template(data: BriefData) -> str:
-    tz = data.tz
+def header_lines(data: BriefData) -> list[str]:
+    """Title and source-status lines. Built by code for both the template and the writer."""
     lines = [f"# Compass brief: {data.date:%A}, {data.date:%B} {data.date.day}", ""]
-
     for error in data.errors:
         lines.append(f"> **Source failed:** {error}. Its data is from the last good run.")
     for note in data.notes:
         lines.append(f"> **Not configured:** {note}.")
     if data.errors or data.notes:
         lines.append("")
+    return lines
+
+
+def change_lines(data: BriefData) -> list[str]:
+    return [_change_line(c, data) for c in data.changes]
+
+
+def due_line(t: Task, data: BriefData) -> str:
+    due_local = t.due.astimezone(data.tz)
+    when = (f"was due {_day(due_local.date())} {due_local:%H:%M}" if t.due <= data.now
+            else f"due {_day(due_local.date())} {due_local:%H:%M} ({_until(t.due, data.now)})")
+    work = f"~{_dur(t.remaining_minutes)} of work left" if t.remaining_minutes else "no time estimated"
+    flag = " · _missing from the last fetch_" if t.missing else ""
+    return f"- **{t.title}**{_course(t)} · {when} · {work}{flag}"
+
+
+def render_template(data: BriefData) -> str:
+    tz = data.tz
+    lines = header_lines(data)
 
     # Today's plan
     lines += ["## Today's plan", ""]
@@ -157,7 +175,7 @@ def render_template(data: BriefData) -> str:
     # What changed
     lines += ["## What changed", ""]
     if data.changes:
-        lines += [f"- {_change_line(c, data)}" for c in data.changes]
+        lines += [f"- {line}" for line in change_lines(data)]
     else:
         lines.append("No changes since the last run.")
     lines.append("")

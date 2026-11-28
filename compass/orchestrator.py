@@ -12,6 +12,8 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from .agents.llm import LLM
+from .agents.writer import write_brief
 from .config import Config, Secrets
 from .connectors.base import Source, SourceResult
 from .connectors.canvas import CanvasError, CanvasSource
@@ -127,22 +129,32 @@ def brief_data(r: Refresh, config: Config, now: datetime) -> BriefData:
 
 def morning(sources: Sequence[Source], store: Store, config: Config, now: datetime,
             brief_dir: Path | str = "briefs",
-            clock: Callable[[], datetime] | None = None, notes: Sequence[str] = ()) -> Path:
+            clock: Callable[[], datetime] | None = None, notes: Sequence[str] = (),
+            llm: LLM | None = None) -> Path:
     """The morning run: refresh, render the brief, save it, and log one `runs` row.
 
     The run is `ok`, `partial` (some source failed or wasn't configured) or `failed` (the pipeline
     itself raised; the exception is re-raised after logging). `clock` gives the finish time;
     without it, `now` is used. `notes` name sources that weren't configured.
+
+    With `llm`, the writer agent writes the brief, falling back to the template on any LLM
+    error (the run is then `partial`). Without it, the template is used.
     """
     def finish(status: str, errors: str) -> None:
         store.log_run("morning", now, clock() if clock else now, status, errors)
 
     try:
         r = refresh(sources, store, config, now, notes)
-        path = save_brief(render_template(brief_data(r, config, now)), r.plan.date, brief_dir)
+        data = brief_data(r, config, now)
+        written = write_brief(data, llm) if llm is not None else None
+        text = written.text if written else render_template(data)
+        path = save_brief(text, r.plan.date, brief_dir)
     except Exception as exc:
         finish("failed", _error_text(exc))
         raise
     problems = r.errors + r.notes
-    finish("partial" if problems else "ok", "; ".join(problems))
+    if written and written.by == "template":
+        problems.append(f"writer ({written.note})")
+    info = [f"writer ({written.note})"] if written and written.by == "claude" and written.note else []
+    finish("partial" if problems else "ok", "; ".join(problems + info))
     return path

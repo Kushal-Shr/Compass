@@ -52,11 +52,16 @@ def _report(r) -> None:
 
 def _cmd_brief(args: argparse.Namespace) -> int:
     run = _setup(args)
+    clock = lambda: datetime.now(run.config.tz)  # noqa: E731
+    # The writer's spend is always logged to compass.db, even in demo mode, so the daily budget
+    # holds across demo runs (the demo's own data lives in memory).
+    llm = None if args.no_llm else LLM(run.config, Store(DB_PATH), clock)
     if run.demo:
-        path = morning(run.sources, run.store, run.config, run.now, brief_dir=DEMO_BRIEF_DIR)
+        path = morning(run.sources, run.store, run.config, run.now, brief_dir=DEMO_BRIEF_DIR,
+                       llm=llm)
     else:
         path = morning(run.sources, run.store, run.config, run.now, notes=run.notes,
-                       clock=lambda: datetime.now(run.config.tz))
+                       clock=clock, llm=llm)
     print(path.read_text(encoding="utf-8"))
     print(f"Saved to {path.resolve()}", file=sys.stderr)
     return 0
@@ -202,7 +207,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=func)
         return p
 
-    add("brief", "build today's plan and write the morning brief", _cmd_brief)
+    brief = add("brief", "build today's plan and write the morning brief", _cmd_brief)
+    brief.add_argument("--no-llm", action="store_true",
+                       help="use the plain template instead of Claude")
     add("plan", "print today's plan as a table", _cmd_plan)
     add("tasks", "list tasks with IDs, due dates and estimates", _cmd_tasks)
     check = sub.add_parser("canvas-check", help="count Canvas courses and upcoming assignments")

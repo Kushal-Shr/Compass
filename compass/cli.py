@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -197,6 +198,23 @@ def _cmd_llm_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    """Runs the MCP server over stdio. Stdout is the protocol, so messages go to stderr."""
+    if args.dir:
+        # Claude Desktop doesn't set a working directory, and Compass's files are relative.
+        try:
+            os.chdir(args.dir)
+        except OSError:
+            print(f"Error: {args.dir} is not a folder Compass can open.", file=sys.stderr)
+            return 1
+    config = load_config()
+    from .mcp.server import build_server  # imported here: only this command needs the MCP SDK
+
+    clock = (lambda: DEMO_TODAY) if args.demo else (lambda: datetime.now(config.tz))
+    build_server(clock).run()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="compass", description="Personal study planner.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -223,6 +241,8 @@ def build_parser() -> argparse.ArgumentParser:
     gcheck.set_defaults(func=_cmd_gcal_check)
     lcheck = sub.add_parser("llm-check", help="make one tiny Claude call and show token counts")
     lcheck.set_defaults(func=_cmd_llm_check)
+    mcp = add("mcp", "run the MCP server for Claude Desktop", _cmd_mcp)
+    mcp.add_argument("--dir", help="the Compass folder (needed when started from somewhere else)")
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)

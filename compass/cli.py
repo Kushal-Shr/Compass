@@ -11,6 +11,7 @@ from pydantic import ValidationError
 
 from .config import Config, load_config, load_env
 from .connectors.canvas import CanvasError, CanvasSource
+from .connectors.gcal import GCalError, GCalSource, google_credentials
 from .connectors.demo import DemoSource
 from .demo import DEMO_TODAY
 from .orchestrator import morning, refresh
@@ -105,6 +106,49 @@ def _cmd_canvas_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_auth(args: argparse.Namespace) -> int:
+    secrets = load_env()
+    try:
+        google_credentials(secrets.google_client_file, interactive=True,
+                           open_browser=not args.no_browser)
+    except GCalError as exc:
+        print(f"Google sign-in failed: {exc}", file=sys.stderr)
+        return 1
+    print("Signed in to Google (calendar read-only). Saved token.json.")
+    return 0
+
+
+def _cmd_gcal_check(args: argparse.Namespace) -> int:
+    """Counts per day only: no titles, so the output is safe to paste anywhere."""
+    config, secrets = load_config(), load_env()
+    now = datetime.now(config.tz)
+    today = now.date()
+    start = datetime.combine(today, datetime.min.time(), tzinfo=config.tz)
+    end = start + timedelta(days=15)
+    try:
+        source = GCalSource(secrets.google_client_file, config.calendars, config.tz)
+        events = source.fetch(start, end).events
+    except GCalError as exc:
+        print(f"Google Calendar check failed: {exc}", file=sys.stderr)
+        return 1
+    s = source.last_stats
+    print(f"Calendars: {s.calendars}. Events kept: {s.kept} "
+          f"({s.all_day} all-day, {s.free} marked free).")
+    print(f"Dropped: {s.declined} declined, {s.cancelled} cancelled, "
+          f"{s.skipped_type} working-location, {s.duplicates} duplicates.")
+    for i in range(15):
+        day = today + timedelta(days=i)
+        day_start = datetime.combine(day, datetime.min.time(), tzinfo=config.tz)
+        day_end = day_start + timedelta(days=1)
+        on_day = [e for e in events if e.start < day_end and e.end > day_start]
+        timed = sum(not e.all_day for e in on_day)
+        extra = [f"{n} {label}" for n, label in (
+            (sum(e.all_day for e in on_day), "all-day"),
+            (sum(not e.busy for e in on_day), "free")) if n]
+        print(f"  {day:%a %b %d}: {timed} timed" + (f" (+ {', '.join(extra)})" if extra else ""))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="compass", description="Personal study planner.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -120,6 +164,13 @@ def build_parser() -> argparse.ArgumentParser:
     add("tasks", "list tasks with IDs, due dates and estimates", _cmd_tasks)
     check = sub.add_parser("canvas-check", help="count Canvas courses and upcoming assignments")
     check.set_defaults(func=_cmd_canvas_check)
+    auth = sub.add_parser("auth", help="sign in to an account once")
+    auth.add_argument("service", choices=["google"])
+    auth.add_argument("--no-browser", action="store_true",
+                      help="print the sign-in link instead of opening a browser")
+    auth.set_defaults(func=_cmd_auth)
+    gcheck = sub.add_parser("gcal-check", help="count Google Calendar events per day")
+    gcheck.set_defaults(func=_cmd_gcal_check)
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)

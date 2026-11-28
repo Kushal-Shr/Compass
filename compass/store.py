@@ -82,6 +82,10 @@ class Store:
     def __init__(self, path: str = "compass.db"):
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
+        # The MCP server keeps a connection open while `compass brief` writes: WAL lets them
+        # overlap, and a blocked writer waits instead of failing. (:memory: ignores WAL.)
+        self.db.execute("PRAGMA busy_timeout = 5000")
+        self.db.execute("PRAGMA journal_mode = WAL")
         self.db.executescript(SCHEMA)
         self._migrate()
 

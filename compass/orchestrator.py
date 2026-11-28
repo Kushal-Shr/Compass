@@ -23,8 +23,9 @@ from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
 from .engine.warnings import Warning, check
 from .models import Change, DayPlan, Event, Task
-from .outputs.brief import BriefData, due_soon, render_template, save_brief
+from .outputs.brief import BriefData, render_template, save_brief
 from .store import Store
+from .views import due_soon
 
 FETCH_PAST_DAYS = 7    # fetch a week back, so recently overdue work is seen
 FETCH_AHEAD_DAYS = 14

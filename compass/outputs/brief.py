@@ -13,8 +13,7 @@ from pydantic import BaseModel
 
 from ..engine.warnings import Warning
 from ..models import Change, DayPlan, Task
-
-DUE_SOON_DAYS = 14
+from ..views import DUE_SOON_DAYS
 
 
 class BriefData(BaseModel):
@@ -32,13 +31,6 @@ class BriefData(BaseModel):
     @property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)
-
-
-def due_soon(tasks: list[Task], now: datetime, days: int = DUE_SOON_DAYS) -> list[Task]:
-    """Every task that isn't submitted and is due before `now + days`, overdue included."""
-    end = now + timedelta(days=days)
-    due = [t for t in tasks if not t.submitted and t.due is not None and t.due <= end]
-    return sorted(due, key=lambda t: (t.due, t.id))
 
 
 # --- formatting helpers -------------------------------------------------------------------

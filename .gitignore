@@ -1,5 +1,7 @@
 .env
 *.db
+*.db-wal
+*.db-shm
 token.json
 credentials.json
 .venv/

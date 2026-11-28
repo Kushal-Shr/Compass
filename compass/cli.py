@@ -210,8 +210,14 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     config = load_config()
     from .mcp.server import build_server  # imported here: only this command needs the MCP SDK
 
-    clock = (lambda: DEMO_TODAY) if args.demo else (lambda: datetime.now(config.tz))
-    build_server(clock).run()
+    if args.demo:
+        # Fake data in memory, planned at DEMO_TODAY, so there's a plan to serve.
+        store, clock = Store(":memory:"), lambda: DEMO_TODAY
+        refresh([DemoSource()], store, config, DEMO_TODAY)
+    else:
+        # Reads what `compass brief` saved. No sources, so .env is never loaded here.
+        store, clock = Store(DB_PATH), lambda: datetime.now(config.tz)
+    build_server(store, config, clock).run()
     return 0
 
 

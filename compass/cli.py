@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 
+from .agents.llm import LLM, LLMError
 from .config import Config, load_config, load_env
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, google_credentials
@@ -175,6 +176,22 @@ def _cmd_gcal_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_llm_check(args: argparse.Namespace) -> int:
+    """One tiny call as the writer agent. Prints the model and token counts, never the prompt."""
+    config = load_config()
+    llm = LLM(config, Store(DB_PATH), clock=lambda: datetime.now(config.tz))
+    try:
+        reply = llm.call("writer", "This is a connectivity check. Reply with exactly: ok", "ping",
+                         cache_system=False, max_tokens=1024)
+    except LLMError as exc:
+        print(f"Claude check failed: {exc}", file=sys.stderr)
+        return 1
+    u = llm.last_usage
+    print(f"Model: {u.model}. Reply: {reply.strip()[:20]!r}")
+    print(f"Tokens: {u.input_tokens} in, {u.output_tokens} out. Cost: ${u.cost:.6f} (logged to llm_calls)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="compass", description="Personal study planner.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -197,6 +214,8 @@ def build_parser() -> argparse.ArgumentParser:
     auth.set_defaults(func=_cmd_auth)
     gcheck = sub.add_parser("gcal-check", help="count Google Calendar events per day")
     gcheck.set_defaults(func=_cmd_gcal_check)
+    lcheck = sub.add_parser("llm-check", help="make one tiny Claude call and show token counts")
+    lcheck.set_defaults(func=_cmd_llm_check)
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)

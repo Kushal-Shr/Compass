@@ -26,6 +26,7 @@ class BriefData(BaseModel):
     changes: list[Change]     # found by this run's merge, so "since the last run"
     warnings: list[Warning]
     errors: list[str]         # one line per source that failed
+    notes: list[str] = []     # one line per source that wasn't configured
     titles: dict[str, str] = {}  # task ID -> title, to describe changes and unplaced tasks
 
     @property
@@ -101,7 +102,9 @@ def render_template(data: BriefData) -> str:
 
     for error in data.errors:
         lines.append(f"> **Source failed:** {error}. Its data is from the last good run.")
-    if data.errors:
+    for note in data.notes:
+        lines.append(f"> **Not configured:** {note}.")
+    if data.errors or data.notes:
         lines.append("")
 
     # Today's plan

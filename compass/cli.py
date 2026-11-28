@@ -6,81 +6,113 @@ import argparse
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import NamedTuple
 
 from pydantic import ValidationError
 
+from .agents.llm import LLM, LLMError
 from .config import Config, load_config, load_env
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, google_credentials
+from .connectors.base import Source
 from .connectors.demo import DemoSource
 from .demo import DEMO_TODAY
-from .orchestrator import morning, refresh
+from .orchestrator import build_sources, morning, refresh
 from .store import Store
 
-NOT_CONNECTED = "Not connected yet. Run with --demo."
+DB_PATH = "compass.db"   # git-ignored (*.db)
 DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real ones of the same date
 
 
-def _demo_setup() -> tuple[Store, Config, datetime]:
-    return Store(":memory:"), load_config(), DEMO_TODAY
+class Run(NamedTuple):
+    sources: list[Source]
+    store: Store
+    config: Config
+    now: datetime
+    notes: list[str]
+    demo: bool
+
+
+def _setup(args: argparse.Namespace) -> Run:
+    """Demo: fake data in memory at DEMO_TODAY. Real: configured sources, compass.db, the clock."""
+    config = load_config()
+    if args.demo:
+        return Run([DemoSource()], Store(":memory:"), config, DEMO_TODAY, [], True)
+    sources, notes = build_sources(config, load_env())
+    return Run(sources, Store(DB_PATH), config, datetime.now(config.tz), notes, False)
+
+
+def _report(r) -> None:
+    """Source problems go to stderr, so the brief or table on stdout stays clean."""
+    for note in r.notes:
+        print(f"Not configured: {note}", file=sys.stderr)
+    for error in r.errors:
+        print(f"Source failed: {error}", file=sys.stderr)
 
 
 def _cmd_brief(args: argparse.Namespace) -> int:
-    if not args.demo:
-        print(NOT_CONNECTED, file=sys.stderr)
-        return 1
-    store, config, now = _demo_setup()
-    path = morning([DemoSource()], store, config, now, brief_dir=DEMO_BRIEF_DIR)
+    run = _setup(args)
+    clock = lambda: datetime.now(run.config.tz)  # noqa: E731
+    # The writer's spend is always logged to compass.db, even in demo mode, so the daily budget
+    # holds across demo runs (the demo's own data lives in memory).
+    llm = None if args.no_llm else LLM(run.config, Store(DB_PATH), clock)
+    if run.demo:
+        path = morning(run.sources, run.store, run.config, run.now, brief_dir=DEMO_BRIEF_DIR,
+                       llm=llm)
+    else:
+        path = morning(run.sources, run.store, run.config, run.now, notes=run.notes,
+                       clock=clock, llm=llm)
     print(path.read_text(encoding="utf-8"))
-    print(f"Saved to {path}", file=sys.stderr)
+    print(f"Saved to {path.resolve()}", file=sys.stderr)
     return 0
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
-    if not args.demo:
-        print(NOT_CONNECTED, file=sys.stderr)
-        return 1
-    store, config, now = _demo_setup()
-    plan = refresh([DemoSource()], store, config, now).plan
-    tz = config.tz
+    run = _setup(args)
+    r = refresh(run.sources, run.store, run.config, run.now, run.notes)
+    _report(r)
+    plan, tz = r.plan, run.config.tz
+    titles = {t.id: t.title for t in r.tasks}
     print(f"Plan for {plan.date:%A %Y-%m-%d}\n")
     print(f"{'Time':<13} {'Kind':<10} What")
     for b in plan.blocks:
         print(f"{b.start.astimezone(tz):%H:%M}–{b.end.astimezone(tz):%H:%M}   {b.kind:<10} {b.title}")
     study = sum(b.minutes for b in plan.blocks if b.kind == "study")
-    print(f"\nStudy: {study} min (cap {config.planner.daily_cap_minutes})")
+    print(f"\nStudy: {study} min (cap {run.config.planner.daily_cap_minutes})")
     if plan.unplaced:
-        print(f"Didn't fit: {', '.join(plan.unplaced)}")
+        print(f"Didn't fit: {', '.join(titles.get(i, i) for i in plan.unplaced)}")
     return 0
 
 
 def _cmd_tasks(args: argparse.Namespace) -> int:
-    if not args.demo:
-        print(NOT_CONNECTED, file=sys.stderr)
-        return 1
-    store, config, now = _demo_setup()
-    tasks = refresh([DemoSource()], store, config, now).tasks
-    tz = config.tz
-    print(f"{'ID':<12} {'Due':<17} {'Est':>5}  {'Status':<10} Title")
-    for t in sorted(tasks, key=lambda t: (t.due is None, t.due or now, t.id)):
+    run = _setup(args)
+    r = refresh(run.sources, run.store, run.config, run.now, run.notes)
+    _report(r)
+    tz = run.config.tz
+    print(f"{'ID':<16} {'Due':<17} {'Est':>5}  {'Status':<10} Title")
+    for t in sorted(r.tasks, key=lambda t: (t.due is None, t.due or run.now, t.id)):
         due = f"{t.due.astimezone(tz):%a %m-%d %H:%M}" if t.due else "-"
         status = "submitted" if t.submitted else "missing" if t.missing else ""
-        print(f"{t.id:<12} {due:<17} {t.est_minutes:>4}m  {status:<10} {t.title}")
+        print(f"{t.id:<16} {due:<17} {t.est_minutes:>4}m  {status:<10} {t.title}")
     return 0
 
 
 def _cmd_estimate(args: argparse.Namespace) -> int:
-    if not args.demo:
-        print(NOT_CONNECTED, file=sys.stderr)
-        return 1
-    store, config, now = _demo_setup()
-    refresh([DemoSource()], store, config, now)
+    """Sets a manual estimate. Real mode uses tasks already in compass.db (no fetch)."""
+    run = _setup(args)
+    if run.demo:
+        refresh(run.sources, run.store, run.config, run.now)
     try:
-        store.set_estimate(args.task_id, args.minutes, now)
-    except (KeyError, ValueError) as exc:
+        run.store.set_estimate(args.task_id, args.minutes, run.now)
+    except KeyError:
+        hint = "" if run.demo else " Run `compass tasks` to see task IDs."
+        print(f"Error: unknown task {args.task_id}.{hint}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
         print(f"Error: {exc.args[0]}", file=sys.stderr)
         return 1
-    print(f"Set {args.task_id} to {args.minutes} min (demo database, not saved).")
+    where = "demo database, not saved" if run.demo else DB_PATH
+    print(f"Set {args.task_id} to {args.minutes} min ({where}).")
     return 0
 
 
@@ -149,6 +181,22 @@ def _cmd_gcal_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_llm_check(args: argparse.Namespace) -> int:
+    """One tiny call as the writer agent. Prints the model and token counts, never the prompt."""
+    config = load_config()
+    llm = LLM(config, Store(DB_PATH), clock=lambda: datetime.now(config.tz))
+    try:
+        reply = llm.call("writer", "This is a connectivity check. Reply with exactly: ok", "ping",
+                         cache_system=False, max_tokens=1024)
+    except LLMError as exc:
+        print(f"Claude check failed: {exc}", file=sys.stderr)
+        return 1
+    u = llm.last_usage
+    print(f"Model: {u.model}. Reply: {reply.strip()[:20]!r}")
+    print(f"Tokens: {u.input_tokens} in, {u.output_tokens} out. Cost: ${u.cost:.6f} (logged to llm_calls)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="compass", description="Personal study planner.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -159,7 +207,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=func)
         return p
 
-    add("brief", "build today's plan and write the morning brief", _cmd_brief)
+    brief = add("brief", "build today's plan and write the morning brief", _cmd_brief)
+    brief.add_argument("--no-llm", action="store_true",
+                       help="use the plain template instead of Claude")
     add("plan", "print today's plan as a table", _cmd_plan)
     add("tasks", "list tasks with IDs, due dates and estimates", _cmd_tasks)
     check = sub.add_parser("canvas-check", help="count Canvas courses and upcoming assignments")
@@ -171,6 +221,8 @@ def build_parser() -> argparse.ArgumentParser:
     auth.set_defaults(func=_cmd_auth)
     gcheck = sub.add_parser("gcal-check", help="count Google Calendar events per day")
     gcheck.set_defaults(func=_cmd_gcal_check)
+    lcheck = sub.add_parser("llm-check", help="make one tiny Claude call and show token counts")
+    lcheck.set_defaults(func=_cmd_llm_check)
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)

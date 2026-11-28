@@ -12,8 +12,12 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from .config import Config
+from .agents.llm import LLM
+from .agents.writer import write_brief
+from .config import Config, Secrets
 from .connectors.base import Source, SourceResult
+from .connectors.canvas import CanvasError, CanvasSource
+from .connectors.gcal import GCalSource
 from .engine.estimate import auto_estimates
 from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
@@ -25,6 +29,27 @@ from .store import Store
 FETCH_PAST_DAYS = 7    # fetch a week back, so recently overdue work is seen
 FETCH_AHEAD_DAYS = 14
 ERROR_MAX_CHARS = 200
+
+
+def build_sources(config: Config, secrets: Secrets,
+                  token_file: Path | str = "token.json") -> tuple[list[Source], list[str]]:
+    """The real sources that are set up, plus a note for each one that isn't."""
+    sources: list[Source] = []
+    notes: list[str] = []
+    if secrets.canvas_base_url and secrets.canvas_token:
+        try:
+            sources.append(CanvasSource(secrets.canvas_base_url,
+                                        secrets.canvas_token.get_secret_value(), config.tz))
+        except CanvasError as exc:
+            notes.append(f"canvas not configured ({exc})")
+    else:
+        notes.append("canvas not configured (set CANVAS_BASE_URL and CANVAS_TOKEN in .env)")
+    if Path(token_file).exists():
+        sources.append(GCalSource(secrets.google_client_file, config.calendars, config.tz,
+                                  token_file=token_file))
+    else:
+        notes.append("gcal not configured (run: compass auth google)")
+    return sources, notes
 
 
 def apply_estimates(store: Store) -> int:
@@ -64,13 +89,15 @@ class Refresh(BaseModel):
     events: list[Event]
     plan: DayPlan
     warnings: list[Warning]
+    notes: list[str] = []  # sources that weren't configured, so weren't fetched
 
     @property
     def errors(self) -> list[str]:
         return [f"{r.source} ({r.error})" for r in self.results if not r.ok]
 
 
-def refresh(sources: Sequence[Source], store: Store, config: Config, now: datetime) -> Refresh:
+def refresh(sources: Sequence[Source], store: Store, config: Config, now: datetime,
+            notes: Sequence[str] = ()) -> Refresh:
     """Fetch, merge (main thread), estimate, plan today and check warnings. Saves today's plan."""
     window = (now - timedelta(days=FETCH_PAST_DAYS), now + timedelta(days=FETCH_AHEAD_DAYS))
     results = fetch_all(sources, *window)
@@ -89,33 +116,45 @@ def refresh(sources: Sequence[Source], store: Store, config: Config, now: dateti
     store.save_plan(plan)
     warnings = check(tasks, events, config, now)
     return Refresh(results=results, changes=changes, tasks=tasks, events=events, plan=plan,
-                   warnings=warnings)
+                   warnings=warnings, notes=list(notes))
 
 
 def brief_data(r: Refresh, config: Config, now: datetime) -> BriefData:
     return BriefData(
         date=r.plan.date, now=now, timezone=config.timezone, plan=r.plan,
         due=due_soon(r.tasks, now), changes=r.changes, warnings=r.warnings, errors=r.errors,
-        titles={t.id: t.title for t in r.tasks},
+        notes=r.notes, titles={t.id: t.title for t in r.tasks},
     )
 
 
 def morning(sources: Sequence[Source], store: Store, config: Config, now: datetime,
             brief_dir: Path | str = "briefs",
-            clock: Callable[[], datetime] | None = None) -> Path:
+            clock: Callable[[], datetime] | None = None, notes: Sequence[str] = (),
+            llm: LLM | None = None) -> Path:
     """The morning run: refresh, render the brief, save it, and log one `runs` row.
 
-    The run is `ok`, `partial` (some source failed) or `failed` (the pipeline itself raised; the
-    exception is re-raised after logging). `clock` gives the finish time; without it, `now` is used.
+    The run is `ok`, `partial` (some source failed or wasn't configured) or `failed` (the pipeline
+    itself raised; the exception is re-raised after logging). `clock` gives the finish time;
+    without it, `now` is used. `notes` name sources that weren't configured.
+
+    With `llm`, the writer agent writes the brief, falling back to the template on any LLM
+    error (the run is then `partial`). Without it, the template is used.
     """
     def finish(status: str, errors: str) -> None:
         store.log_run("morning", now, clock() if clock else now, status, errors)
 
     try:
-        r = refresh(sources, store, config, now)
-        path = save_brief(render_template(brief_data(r, config, now)), r.plan.date, brief_dir)
+        r = refresh(sources, store, config, now, notes)
+        data = brief_data(r, config, now)
+        written = write_brief(data, llm) if llm is not None else None
+        text = written.text if written else render_template(data)
+        path = save_brief(text, r.plan.date, brief_dir)
     except Exception as exc:
         finish("failed", _error_text(exc))
         raise
-    finish("partial" if r.errors else "ok", "; ".join(r.errors))
+    problems = r.errors + r.notes
+    if written and written.by == "template":
+        problems.append(f"writer ({written.note})")
+    info = [f"writer ({written.note})"] if written and written.by == "claude" and written.note else []
+    finish("partial" if problems else "ok", "; ".join(problems + info))
     return path

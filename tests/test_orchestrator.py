@@ -110,9 +110,8 @@ def test_changes_reach_the_brief(tmp_path):
     assert len(runs(store)) == 2
 
 
-def test_cli_demo_commands(tmp_path, monkeypatch, capsys):
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "config.yaml").write_text(
+def write_config(folder):
+    (folder / "config.yaml").write_text(
         'timezone: America/Chicago\n'
         'day_window: {start: "08:00", end: "23:00"}\n'
         'protected: []\n'
@@ -120,6 +119,11 @@ def test_cli_demo_commands(tmp_path, monkeypatch, capsys):
         ' daily_cap_minutes: 360}\n'
         'calendars: [primary]\n'
         'models: {writer: claude-sonnet-5-5}\n')
+
+
+def test_cli_demo_commands(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    write_config(tmp_path)
     assert main(["brief", "--demo"]) == 0
     assert (tmp_path / "briefs" / "demo" / "2026-11-30.md").exists()
     assert "# Compass brief" in capsys.readouterr().out
@@ -130,5 +134,72 @@ def test_cli_demo_commands(tmp_path, monkeypatch, capsys):
     assert main(["estimate", "demo:110", "90", "--demo"]) == 0
     assert main(["estimate", "demo:nope", "90", "--demo"]) == 1
     capsys.readouterr()
-    assert main(["brief"]) == 1
-    assert "Not connected yet" in capsys.readouterr().err
+
+
+def test_cli_real_brief_with_nothing_configured(tmp_path, monkeypatch, capsys):
+    """No .env, no token.json: both sources are skipped with notes, and nothing touches the net."""
+    monkeypatch.chdir(tmp_path)
+    for var in ("CANVAS_BASE_URL", "CANVAS_TOKEN", "GOOGLE_CLIENT_FILE", "ANTHROPIC_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    write_config(tmp_path)
+    assert main(["brief"]) == 0
+    out, err = capsys.readouterr()
+    assert "> **Not configured:** canvas not configured (set CANVAS_BASE_URL" in out
+    assert "> **Not configured:** gcal not configured (run: compass auth google)." in out
+    assert "Saved to" in err and (tmp_path / "compass.db").exists()
+    assert main(["estimate", "canvas:1", "30"]) == 1
+    assert "Run `compass tasks`" in capsys.readouterr().err
+
+
+class Slow:
+    """Waits at a barrier: both fetches must be running at once to get past it."""
+
+    def __init__(self, name: str, barrier, result=None, fail: bool = False):
+        self.name, self.barrier, self.result, self.fail = name, barrier, result, fail
+
+    def fetch(self, start, end) -> SourceResult:
+        self.barrier.wait()  # raises BrokenBarrierError on timeout if fetches ran one at a time
+        if self.fail:
+            raise TimeoutError("took too long")
+        return self.result
+
+
+def test_two_sources_run_in_parallel_and_one_failing_keeps_the_other(tmp_path):
+    import threading
+    barrier = threading.Barrier(2, timeout=5)
+    task = Task(id="canvas:1", title="Lab 2", source="canvas", course="FAKE 1",
+                due=NOW + timedelta(days=2), points=10)
+    canvas = Slow("canvas", barrier, SourceResult(source="canvas", tasks=[task]))
+    gcal = Slow("gcal", barrier, fail=True)
+    store = Store(":memory:")
+    path = morning([canvas, gcal], store, CONFIG, NOW, brief_dir=tmp_path)
+    text = path.read_text()
+    assert "**Lab 2**" in text
+    assert "**Source failed:** gcal (TimeoutError: took too long)" in text
+    assert runs(store) == [("morning", "partial", "gcal (TimeoutError: took too long)")]
+
+
+def test_unconfigured_source_gives_note(tmp_path):
+    from compass.config import Secrets
+    from compass.orchestrator import build_sources
+    sources, notes = build_sources(CONFIG, Secrets(), token_file=tmp_path / "token.json")
+    assert sources == []
+    assert notes == ["canvas not configured (set CANVAS_BASE_URL and CANVAS_TOKEN in .env)",
+                     "gcal not configured (run: compass auth google)"]
+    path = morning([DemoSource()], Store(":memory:"), CONFIG, NOW, brief_dir=tmp_path, notes=notes)
+    text = path.read_text()
+    assert "> **Not configured:** canvas not configured" in text
+    assert "Problem Set 7" in text
+
+
+def test_configured_sources_are_built(tmp_path):
+    from compass.config import Secrets
+    from compass.orchestrator import build_sources
+    token = tmp_path / "token.json"
+    token.write_text("{}")
+    secrets = Secrets(canvas_base_url="https://canvas.example.edu", canvas_token="fakefakefakefake")
+    sources, notes = build_sources(CONFIG, secrets, token_file=token)
+    assert [s.name for s in sources] == ["canvas", "gcal"] and notes == []
+    bad = Secrets(canvas_base_url="http://canvas.example.edu", canvas_token="fakefakefakefake")
+    _, notes = build_sources(CONFIG, bad, token_file=token)
+    assert notes and "https" in notes[0]

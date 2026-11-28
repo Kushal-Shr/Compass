@@ -242,6 +242,19 @@ class Store:
                   title=r["title"] or "", task_id=r["task_id"])
             for r in rows])
 
+    def log_llm_call(self, agent: str, model: str, input_tokens: int, output_tokens: int,
+                     cost: float, cache_hit: bool, ts: datetime) -> None:
+        self.db.execute("INSERT INTO llm_calls VALUES (?,?,?,?,?,?,?)",
+                        (agent, model, input_tokens, output_tokens, cost, int(cache_hit), _iso(ts)))
+        self.db.commit()
+
+    def llm_tokens_since(self, agent: str, since: datetime) -> int:
+        """Input plus output tokens the agent used since `since` (UTC strings compare in order)."""
+        row = self.db.execute(
+            "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM llm_calls"
+            " WHERE agent=? AND ts >= ?", (agent, _iso(since))).fetchone()
+        return int(row[0])
+
     def log_run(self, workflow: str, started: datetime, finished: datetime, status: str,
                 errors: str = "") -> None:
         self.db.execute("INSERT INTO runs VALUES (?,?,?,?,?)",

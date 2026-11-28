@@ -86,6 +86,15 @@ class Config(_Section):
     planner: Planner
     calendars: list[str] = Field(min_length=1)
     models: dict[str, str]  # agent name -> model ID
+    budgets: dict[str, int] = {}  # agent name -> daily token budget (input + output)
+
+    @field_validator("budgets")
+    @classmethod
+    def _positive_budgets(cls, value: dict[str, int]) -> dict[str, int]:
+        bad = [agent for agent, tokens in value.items() if tokens <= 0]
+        if bad:
+            raise ValueError(f"budgets must be positive: {bad}")
+        return value
 
     @field_validator("timezone")
     @classmethod

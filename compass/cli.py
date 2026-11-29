@@ -3,25 +3,40 @@
 from __future__ import annotations
 
 import argparse
+import os
+import socket
 import sys
-from datetime import datetime, timedelta
+from collections import Counter
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
+import yaml
 from pydantic import ValidationError
 
+from .agents.demo_llm import DemoLLM
 from .agents.llm import LLM, LLMError
-from .config import Config, load_config, load_env
+from .agents.scout import select_daily
+from .config import Config, Profile, load_config, load_env, load_profile
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, google_credentials
+from .connectors.jobs_ats import AtsJobsSource
+from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
-from .connectors.demo import DemoSource
+from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
 from .demo import DEMO_TODAY
-from .orchestrator import build_sources, morning, refresh
+from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection
+from .models import Job
+from .orchestrator import (
+    JobSearch, build_sources, fetch_jobs, find_internships, morning, refresh, scout_listings,
+)
+from .outputs.brief import FLAG_TEXT
 from .store import Store
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
 DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real ones of the same date
+DEMO_PROFILE = "profile.example.yaml"      # made-up, so --demo never reads the real profile
 
 
 class Run(NamedTuple):
@@ -50,18 +65,48 @@ def _report(r) -> None:
         print(f"Source failed: {error}", file=sys.stderr)
 
 
+def _job_sources(config: Config, now: datetime,
+                 demo: bool) -> tuple[Source, Callable[..., AtsJobsSource]]:
+    """The internship lists, and a builder for the source that checks company boards."""
+    if demo:
+        return demo_github_source(), demo_ats_source
+    return (GitHubJobsSource(config.jobs.github_repos, config.tz, now),
+            lambda due: AtsJobsSource(due, config.tz, max_boards=config.jobs.max_boards_per_run))
+
+
+def _job_search(run: Run, llm: LLM | None) -> tuple[JobSearch | None, list[str]]:
+    """The morning run's internship search, or a note saying what to set up."""
+    path = DEMO_PROFILE if run.demo else "profile.yaml"
+    if not run.demo and not run.config.jobs.github_repos:
+        return None, ["internships not configured (add repos under jobs.github_repos in "
+                      "config.yaml)"]
+    try:
+        profile = load_profile(path)
+    except FileNotFoundError:
+        return None, [f"internships not configured (copy profile.example.yaml to {path} and "
+                      "fill it in)"]
+    except (ValidationError, yaml.YAMLError):  # the error text would quote the profile
+        return None, [f"internships not configured ({path} is invalid: compare it with "
+                      "profile.example.yaml)"]
+    github, ats = _job_sources(run.config, run.now, run.demo)
+    # The demo's scores are made up, so it needs no account even for this step.
+    return JobSearch(github, ats, profile, DemoLLM() if run.demo else llm), []
+
+
 def _cmd_brief(args: argparse.Namespace) -> int:
     run = _setup(args)
     clock = lambda: datetime.now(run.config.tz)  # noqa: E731
     # The writer's spend is always logged to compass.db, even in demo mode, so the daily budget
     # holds across demo runs (the demo's own data lives in memory).
     llm = None if args.no_llm else LLM(run.config, Store(DB_PATH), clock)
+    jobs, job_notes = _job_search(run, llm)
     if run.demo:
         path = morning(run.sources, run.store, run.config, run.now, brief_dir=DEMO_BRIEF_DIR,
-                       llm=llm)
+                       llm=llm, jobs=jobs, notes=job_notes)
     else:
-        path = morning(run.sources, run.store, run.config, run.now, notes=run.notes,
-                       clock=clock, llm=llm)
+        path = morning(run.sources, run.store, run.config, run.now, notes=run.notes + job_notes,
+                       clock=clock, llm=llm, jobs=jobs,
+                       progress=lambda line: print(line, file=sys.stderr, flush=True))
     print(path.read_text(encoding="utf-8"))
     print(f"Saved to {path.resolve()}", file=sys.stderr)
     return 0
@@ -89,11 +134,12 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
     r = refresh(run.sources, run.store, run.config, run.now, run.notes)
     _report(r)
     tz = run.config.tz
-    print(f"{'ID':<16} {'Due':<17} {'Est':>5}  {'Status':<10} Title")
+    print(f"{'ID':<16} {'Due':<17} {'Est':>5} {'Done':>5} {'Left':>5}  {'Status':<10} Title")
     for t in sorted(r.tasks, key=lambda t: (t.due is None, t.due or run.now, t.id)):
         due = f"{t.due.astimezone(tz):%a %m-%d %H:%M}" if t.due else "-"
         status = "submitted" if t.submitted else "missing" if t.missing else ""
-        print(f"{t.id:<16} {due:<17} {t.est_minutes:>4}m  {status:<10} {t.title}")
+        print(f"{t.id:<16} {due:<17} {t.est_minutes:>4}m {t.done_minutes:>4}m "
+              f"{t.remaining_minutes:>4}m  {status:<10} {t.title}")
     return 0
 
 
@@ -116,6 +162,27 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_log(args: argparse.Namespace) -> int:
+    """Logs time spent on a task. Real mode uses tasks already in compass.db (no fetch)."""
+    run = _setup(args)
+    if run.demo:
+        refresh(run.sources, run.store, run.config, run.now)
+    try:
+        run.store.add_progress(args.task_id, args.minutes, " ".join(args.note), "cli", run.now)
+    except KeyError:
+        hint = "" if run.demo else " Run `compass tasks` to see task IDs."
+        print(f"Error: unknown task {args.task_id}.{hint}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"Error: {exc.args[0]}", file=sys.stderr)
+        return 1
+    task = next(t for t in run.store.get_tasks() if t.id == args.task_id)
+    where = "demo database, not saved" if run.demo else DB_PATH
+    print(f"Logged {args.minutes} min on {task.id} ({where}). "
+          f"{task.done_minutes} of {task.est_minutes} min done, {task.remaining_minutes} min left.")
+    return 0
+
+
 def _cmd_canvas_check(args: argparse.Namespace) -> int:
     """Counts only: no titles or names, so the output is safe to paste anywhere."""
     config, secrets = load_config(), load_env()
@@ -135,6 +202,173 @@ def _cmd_canvas_check(args: argparse.Namespace) -> int:
                                            if s.courses_skipped else ""))
     print(f"Assignments due in the next 14 days: {s.in_window} ({s.submitted} already submitted)")
     print(f"Other assignments seen: {s.outside_window} outside that window, {s.undated} with no due date")
+    return 0
+
+
+def _cmd_jobs_check(args: argparse.Namespace) -> int:
+    """Counts per source. Reads public pages and APIs (no login, `.env` not loaded).
+
+    Real mode saves the listings and the company boards to compass.db, which is how the board
+    watch list builds up. Demo mode keeps them in memory.
+    """
+    config = load_config()
+    if args.demo:
+        now, store = DEMO_TODAY, Store(":memory:")
+    elif config.jobs.github_repos:
+        now, store = datetime.now(config.tz), Store(DB_PATH)
+    else:
+        print("Add repos under jobs.github_repos in config.yaml first.", file=sys.stderr)
+        return 1
+    github, ats = _job_sources(config, now, args.demo)
+    used: list[AtsJobsSource] = []  # kept for its per-board counts
+
+    def boards(due):
+        used.append(ats(due))
+        return used[0]
+
+    run = fetch_jobs(github, boards, store, config, now)
+    today = now.date()
+
+    def ages(jobs) -> tuple[int, int]:
+        days = [(today - j.posted_at.astimezone(config.tz).date()).days for j in jobs if j.posted_at]
+        return sum(d <= 1 for d in days), sum(d == 2 for d in days)
+
+    print(f"{'List':<40} {'Open':>5} {'0-1 days':>9} {'2 days':>7} {'Closed':>7} {'Unread':>7}")
+    for s in github.last_stats:
+        if s.error:
+            print(f"{s.repo:<40} failed: {s.error}")
+            continue
+        print(f"{s.repo:<40} {s.open:>5} {s.recent:>9} {s.two_days:>7} {s.closed:>7} "
+              f"{s.unreadable:>7}")
+
+    source, found = used[0], run.results[1].jobs
+    print(f"\n{'Company boards':<16} {'Checked':>8} {'Failed':>7} {'Internships':>12} "
+          f"{'0-1 days':>9} {'2 days':>7}")
+    for label, providers, job_source in (("Greenhouse", ("greenhouse",), "greenhouse"),
+                                         ("Lever", ("lever", "lever_eu"), "lever")):
+        checked = [s for s in source.last_stats if s.provider in providers]
+        jobs = [j for j in found if j.source == job_source]
+        recent, two = ages(jobs)
+        print(f"{label:<16} {len(checked):>8} {sum(bool(s.error) for s in checked):>7} "
+              f"{len(jobs):>12} {recent:>9} {two:>7}")
+    print(f"Checked {run.boards_checked} of {run.boards_known} known boards "
+          f"(up to {config.jobs.max_boards_per_run} a run, longest unchecked first).")
+    if failures := Counter(s.error for s in source.last_stats if s.error):
+        print("Board failures: " + ", ".join(f"{n} x {e}" for e, n in failures.most_common()))
+    if source.stopped:
+        print(f"Stopped early: {source.stopped}.")
+
+    listed = run.results[0].jobs + found
+    where = "demo database, not saved" if args.demo else DB_PATH
+    print(f"\n{len(listed)} listings read, {ages(listed)[0]} posted today or yesterday, "
+          f"{run.new} new to Compass ({where}). The same job from two sources counts twice "
+          "until step 2.7.")
+    failed = any(s.error for s in github.last_stats) or any(not r.ok for r in run.results)
+    return 1 if failed or source.stopped else 0
+
+
+def _hours(text: str) -> int:
+    """"48h" or "3d", as hours."""
+    value = text.strip().lower()
+    if len(value) < 2 or value[-1] not in "hd" or not value[:-1].isdigit() or int(value[:-1]) < 1:
+        raise argparse.ArgumentTypeError(f"use hours or days, such as 48h or 3d, not {text!r}")
+    return int(value[:-1]) * (24 if value[-1] == "d" else 1)
+
+
+def _print_job(job: Job, config: Config, head: str = "", reason: str = "") -> None:
+    posted = job.posted_at.astimezone(config.tz)
+    flags = "".join(f"  [{FLAG_TEXT.get(f, f)}]" for f in job.flags)
+    print(f"\n{head}{job.company}: {job.title}{flags}")
+    if reason:
+        print(f"  {reason}")
+    print(f"  {job.location or 'Remote'} · posted {posted:%a %b} {posted.day} · "
+          f"{', '.join(job.sources)}")
+    print(f"  {job.url}")
+
+
+def _show_scored(jobs: list[Job], store: Store, profile: Profile, config: Config,
+                 now: datetime, args: argparse.Namespace) -> int:
+    """Has the scout judge what it hasn't yet (this calls Claude), then prints the best."""
+    llm = DemoLLM() if args.demo else LLM(config, store, lambda: datetime.now(config.tz))
+    def progress(line: str) -> None:
+        if not args.demo:  # the demo answers at once
+            print(line, file=sys.stderr, flush=True)
+
+    found = scout_listings(jobs, store, profile, llm, progress)
+    for note in found.notes:
+        print(f"Scout: {note}", file=sys.stderr)
+    if args.demo:
+        print("Demo scores are made up. Claude isn't called.")
+    else:
+        spent = store.llm_cost_since(now, ("scout_filter", "scout"))
+        print(f"Claude screened {found.screened} and scored {found.scored} listings in this run "
+              f"(${spent:.3f}).")
+
+    low = config.jobs.min_score
+    qualified = select_daily(found.jobs, low, target=(0, len(found.jobs)))  # without the cap
+    picks = select_daily(found.jobs, low)
+    print(f"\n## Best matches: {len(picks)} of {len(qualified)} scoring {low} or higher")
+    for job in picks:
+        _print_job(job, config, head=f"{job.score}  ", reason=job.reason)
+
+    below = sorted((j for j in found.jobs if j.score is not None and j.score < low),
+                   key=lambda j: (-j.score, j.company.lower(), j.title))
+    dropped = sorted((j for j in found.jobs if j.score is None and j.screen == "drop"),
+                     key=lambda j: (j.company.lower(), j.title))
+    unjudged = sum(j.score is None and j.screen != "drop" for j in found.jobs)
+    if args.all:
+        rest = qualified[len(picks):]
+        for title, group in ((f"Also {low} or higher", rest), (f"Below {low}", below),
+                             ("Dropped by the first pass", dropped)):
+            if group:
+                print(f"\n## {title} ({len(group)})")
+                for job in group:
+                    score = "-" if job.score is None else job.score
+                    print(f"{score:>3}  {job.company}: {job.title}\n     {job.reason}")
+    if not args.all:
+        print(f"\nNot shown above: {len(below)} below {low}, {len(dropped)} dropped by the first "
+              "pass" + (" (--all lists them)." if below or dropped else "."))
+    if unjudged:
+        print(f"Not judged yet: {unjudged}. Run the command again to retry them.")
+    return 1 if found.notes else 0
+
+
+def _cmd_jobs(args: argparse.Namespace) -> int:
+    """The filtered list from saved listings. `compass jobs-check` refreshes them."""
+    if args.all and not args.scored:
+        print("--all goes with --scored.", file=sys.stderr)
+        return 1
+    config = load_config()
+    if args.demo:
+        now, store = DEMO_TODAY, Store(":memory:")
+        fetch_jobs(demo_github_source(), demo_ats_source, store, config, now)
+    else:
+        now, store = datetime.now(config.tz), Store(DB_PATH)
+    try:
+        profile = load_profile(DEMO_PROFILE if args.demo else "profile.yaml")
+    except FileNotFoundError:
+        print("profile.yaml not found. Copy profile.example.yaml to profile.yaml and fill it in.",
+              file=sys.stderr)
+        return 1
+    saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    if not saved:
+        print("No listings saved yet. Run `compass jobs-check` first.", file=sys.stderr)
+        return 1
+    unique = dedupe(saved)
+    jobs = filter_jobs(unique, profile, now, args.since)
+    window = f"{args.since} h" if args.since % 24 or args.since == 48 else f"{args.since // 24} d"
+    print(f"{len(jobs)} listings: US or US-remote, {profile.season}, posted within {window}. "
+          f"From {len(saved)} saved, {len(unique)} after removing duplicates.")
+    left_out = Counter(rejection(j, profile, now, args.since) for j in unique)
+    unknown = left_out["unknown location"]
+    print(f"Left out of those recent enough: {left_out['location']} outside the US, "
+          f"{unknown} with an unrecognised location, {left_out['season']} for another season.")
+    if args.scored:
+        return _show_scored(jobs, store, profile, config, now, args)
+    for label, group in group_by_age(jobs, now).items():
+        print(f"\n## {label[0].upper() + label[1:]} ({len(group)})")
+        for job in group:
+            _print_job(job, config)
     return 0
 
 
@@ -197,6 +431,72 @@ def _cmd_llm_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_mcp(args: argparse.Namespace) -> int:
+    """Runs the MCP server over stdio. Stdout is the protocol, so messages go to stderr."""
+    if args.dir:
+        # Claude Desktop doesn't set a working directory, and Compass's files are relative.
+        try:
+            os.chdir(args.dir)
+        except OSError:
+            print(f"Error: {args.dir} is not a folder Compass can open.", file=sys.stderr)
+            return 1
+    config = load_config()
+    from .mcp.server import build_server  # imported here: only this command needs the MCP SDK
+
+    if args.demo:
+        # Fake data in memory, planned at DEMO_TODAY, so there's a plan to serve.
+        store, clock = Store(":memory:"), lambda: DEMO_TODAY
+        refresh([DemoSource()], store, config, DEMO_TODAY)
+    else:
+        # Reads what `compass brief` saved. No sources, so .env is never loaded here.
+        store, clock = Store(DB_PATH), lambda: datetime.now(config.tz)
+    build_server(store, config, clock).run()
+    return 0
+
+
+def _demo_store(config: Config) -> Store:
+    """The morning run on fake data, in memory: a plan and an internship list to show."""
+    run = Run([DemoSource()], Store(":memory:"), config, DEMO_TODAY, [], True)
+    refresh(run.sources, run.store, config, run.now)
+    jobs, _ = _job_search(run, None)
+    if jobs is not None:
+        find_internships(jobs, run.store, config, run.now)
+    return run.store
+
+
+def _cmd_dashboard(args: argparse.Namespace) -> int:
+    """Serves the local dashboard until Ctrl+C. It only reads what's saved."""
+    config = load_config()
+    from .outputs import dashboard  # imported here: only this command needs the web server
+
+    if args.demo:
+        open_store, clock = (lambda: _demo_store(config)), (lambda: DEMO_TODAY)
+    else:
+        # Reads what `compass brief` saved. No sources, so .env is never loaded here.
+        open_store, clock = (lambda: Store(DB_PATH)), (lambda: datetime.now(config.tz))
+    with socket.socket() as probe:  # say so plainly, before printing a URL that won't work
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((dashboard.HOST, args.port))
+        except OSError:
+            print(f"Port {args.port} is in use. Is the dashboard already running? "
+                  "Pick another with --port.", file=sys.stderr)
+            return 1
+    print(f"Compass dashboard: http://{dashboard.HOST}:{args.port}/  (Ctrl+C stops it)",
+          flush=True)
+    try:
+        dashboard.serve(dashboard.build_app(open_store, config, clock), args.port)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def _port(text: str) -> int:
+    if not text.isdigit() or not 1 <= int(text) <= 65535:
+        raise argparse.ArgumentTypeError(f"a port is a number from 1 to 65535, not {text!r}")
+    return int(text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="compass", description="Personal study planner.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -209,11 +509,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     brief = add("brief", "build today's plan and write the morning brief", _cmd_brief)
     brief.add_argument("--no-llm", action="store_true",
-                       help="use the plain template instead of Claude")
+                       help="don't call Claude: plain template, and new listings aren't scored")
     add("plan", "print today's plan as a table", _cmd_plan)
     add("tasks", "list tasks with IDs, due dates and estimates", _cmd_tasks)
     check = sub.add_parser("canvas-check", help="count Canvas courses and upcoming assignments")
     check.set_defaults(func=_cmd_canvas_check)
+    add("jobs-check", "fetch and save internship listings, and count them by source",
+        _cmd_jobs_check)
+    jobs = add("jobs", "list recent US internships from the saved listings", _cmd_jobs)
+    jobs.add_argument("--since", type=_hours, default=48, metavar="48h",
+                      help="how far back, in hours or days (default 48h)")
+    jobs.add_argument("--scored", action="store_true",
+                      help="have Claude score new listings against your profile, and show the best")
+    jobs.add_argument("--all", action="store_true",
+                      help="with --scored: also list low scores and dropped listings")
     auth = sub.add_parser("auth", help="sign in to an account once")
     auth.add_argument("service", choices=["google"])
     auth.add_argument("--no-browser", action="store_true",
@@ -223,9 +532,18 @@ def build_parser() -> argparse.ArgumentParser:
     gcheck.set_defaults(func=_cmd_gcal_check)
     lcheck = sub.add_parser("llm-check", help="make one tiny Claude call and show token counts")
     lcheck.set_defaults(func=_cmd_llm_check)
+    mcp = add("mcp", "run the MCP server for Claude Desktop", _cmd_mcp)
+    mcp.add_argument("--dir", help="the Compass folder (needed when started from somewhere else)")
+    dash = add("dashboard", "show today's plan, deadlines and internships in the browser",
+               _cmd_dashboard)
+    dash.add_argument("--port", type=_port, default=8765, help="local port (default 8765)")
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)
+    log = add("log", "record time you spent on a task", _cmd_log)
+    log.add_argument("task_id")
+    log.add_argument("minutes", type=int)
+    log.add_argument("note", nargs="*", help="what you got done (optional)")
     return parser
 
 

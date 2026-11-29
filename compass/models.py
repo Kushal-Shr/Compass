@@ -56,6 +56,44 @@ class DayPlan(BaseModel):
     unplaced: list[str] = []  # task ids that did not fit
 
 
+class Job(BaseModel):
+    id: str  # "job:<source>:<id>", e.g. "job:greenhouse:456"
+    company: str
+    title: str
+    source: str
+    location: str = ""
+    remote: bool = False
+    url: str = ""
+    posted_at: datetime | None = None   # None when the listing gives no date
+    first_seen: datetime | None = None  # set by the store, not sources
+    season: str = ""
+    score: int | None = None            # fit, 0-100, from the scout agent
+    screen: Literal["", "keep", "drop"] = ""  # the scout's first pass; "" means not judged
+    reason: str = ""                    # why it was dropped, or why it got its score
+    flags: list[str] = []    # "citizenship", "no_sponsorship", "advanced_degree": shown, never hidden
+    sources: list[str] = []  # every source of a merged listing; set by dedupe, not stored
+
+
+class Internships(BaseModel):
+    """A day's internship list, as the scout and `select_daily` left it."""
+
+    picks: list[Job] = []    # best first
+    qualified: int = 0       # recent listings scoring high enough, including any past the cap
+    min_score: int
+    wanted: int              # fewer picks than this is worth saying
+    unscored: int = 0        # recent listings Claude hasn't judged yet
+    notes: list[str] = []    # what went wrong while scoring
+    selected_at: datetime | None = None  # when the list was made
+
+
+class JobBoard(BaseModel):
+    """A company's job board to check, e.g. Greenhouse's "acme"."""
+    provider: str  # "greenhouse", "lever" or "lever_eu"
+    board: str
+    company: str = ""
+    last_checked: datetime | None = None
+
+
 class Change(BaseModel):
     entity_id: str
     field: str

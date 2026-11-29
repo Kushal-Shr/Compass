@@ -1,0 +1,140 @@
+"""The `compass` MCP server (stdio). An entry point: `compass mcp` passes in the store, settings
+and clock. It formats what `views` returns and holds no logic of its own.
+
+Only `log_*` tools write, and only by adding rows to append-only user tables (D7). Every other
+tool is read-only.
+
+Stdout carries the protocol, so nothing here may print. Use `logging`, which writes to stderr.
+
+Tools that use the store are `async`, so they run on the thread that opened the SQLite
+connection. Plain functions would run on worker threads.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from datetime import date, datetime
+
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from .. import views
+from ..config import Config
+from ..models import Block, Task
+from ..store import Store
+
+_URL = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+", re.IGNORECASE)
+
+
+def _text(value: str) -> str:
+    """Titles come from Canvas and calendars and can hold meeting or file links with tokens."""
+    return _URL.sub("[link]", value)
+
+
+def _day(d: date) -> str:
+    return f"{d:%a %b} {d.day}"
+
+
+def _json(data: dict) -> str:
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+
+
+def build_server(store: Store, config: Config, clock: Callable[[], datetime]) -> MCPServer:
+    """`clock` returns an aware datetime in the configured timezone."""
+    server = MCPServer("compass", log_level="WARNING")
+
+    def when(dt: datetime) -> str:
+        """Local time written out: "Mon Dec 7, 2:00 PM"."""
+        local = dt.astimezone(config.tz)
+        return f"{_day(local.date())}, {local.hour % 12 or 12}:{local:%M %p}"
+
+    def block(b: Block, view: views.PlanView) -> dict:
+        out = {"start": when(b.start), "end": when(b.end), "kind": b.kind, "title": _text(b.title)}
+        if b.task_id:
+            out["task_id"] = b.task_id
+            if b.task_id in view.tasks:
+                out["course"] = _text(view.tasks[b.task_id].course)
+        return out
+
+    def task(t: Task, now: datetime) -> dict:
+        return {"task_id": t.id, "title": _text(t.title), "course": _text(t.course),
+                "due": when(t.due), "est_minutes": t.est_minutes,
+                "logged_minutes": t.done_minutes, "remaining_minutes": t.remaining_minutes,
+                "status": views.task_status(t, now)}
+
+    @server.tool()
+    def ping() -> str:
+        """Check that Compass is connected. Returns the current local time."""
+        return f"Compass is connected. Local time: {clock():%a %Y-%m-%d %H:%M %Z}"
+
+    @server.tool(structured_output=False)
+    async def get_today_plan(course: str | None = None) -> str:
+        """Today's saved study plan, in time order. Pass a course name (see list_courses) to get
+        only that course's study blocks, plus a count of the other study blocks."""
+        now = clock()
+        today = _day(now.astimezone(config.tz).date())
+        try:
+            view = views.today_plan(store, config, now, course)
+        except views.UnknownCourse as exc:
+            raise ToolError(_text(str(exc))) from None
+        if view is None:
+            return _json({"date": today, "message":
+                          "No plan is saved for today. Tell the user to run `compass brief`."})
+        out: dict = {"date": today}
+        if view.course is not None:
+            out["course"] = _text(view.course)
+        out["blocks"] = [block(b, view) for b in view.plan.blocks]
+        if view.course is not None:
+            out["other_study_blocks"] = view.other_study_blocks
+        if view.plan.unplaced:
+            out["didnt_fit_today"] = [
+                {"task_id": i, "title": _text(view.tasks[i].title) if i in view.tasks else i}
+                for i in view.plan.unplaced]
+        return _json(out)
+
+    @server.tool(structured_output=False)
+    async def get_upcoming(days: int = 7, course: str | None = None) -> str:
+        """Unsubmitted tasks due in the next `days` days (1 to 14), overdue ones included, with
+        estimated, logged and remaining minutes, plus Compass's warnings for the next 14 days.
+        Pass a course name (see list_courses) to narrow it."""
+        if not 1 <= days <= views.DUE_SOON_DAYS:
+            raise ToolError(f"days must be from 1 to {views.DUE_SOON_DAYS}: Compass only fetches "
+                            "that far ahead.")
+        now = clock()
+        try:
+            found = views.upcoming(store, config, now, days, course)
+        except views.UnknownCourse as exc:
+            raise ToolError(_text(str(exc))) from None
+        out: dict = {"now": when(now), "days": days}
+        if found.course is not None:
+            out["course"] = _text(found.course)
+        out["tasks"] = [task(t, now) for t in found.tasks]
+        out["warnings"] = [_text(w.message) for w in found.warnings]
+        return _json(out)
+
+    @server.tool(structured_output=False)
+    async def list_courses() -> str:
+        """Course names exactly as Compass stores them. Use one as the `course` argument."""
+        return _json({"courses": [_text(c) for c in views.courses(store)]})
+
+    @server.tool(structured_output=False)
+    async def log_progress(task_id: str, minutes: int, note: str = "") -> str:
+        """Record time the user says they spent on a task (1 to 600 minutes) and return the time
+        remaining. Only log a number the user gave you. Each call adds a new entry that can't be
+        edited or removed, so log a session once. Get task_id from get_today_plan or
+        get_upcoming."""
+        try:
+            store.add_progress(task_id, minutes, note, "mcp", clock())
+        except KeyError:
+            raise ToolError(_text(f"Unknown task ID {task_id!r}. Use a task_id from "
+                                  "get_today_plan or get_upcoming. Nothing was logged.")) from None
+        except ValueError as exc:
+            raise ToolError(f"{exc}. Nothing was logged.") from None
+        t = next(t for t in store.get_tasks() if t.id == task_id)
+        return _json({"task_id": t.id, "title": _text(t.title), "logged_now": minutes,
+                      "logged_minutes": t.done_minutes, "est_minutes": t.est_minutes,
+                      "remaining_minutes": t.remaining_minutes})
+
+    return server

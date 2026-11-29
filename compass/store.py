@@ -4,7 +4,7 @@ import sqlite3
 import uuid
 from datetime import date, datetime, timezone
 
-from .models import Block, Change, DayPlan, Event, Task
+from .models import Block, Change, DayPlan, Event, Internships, Job, JobBoard, Task
 
 # Version 0. Never edit: later changes go in MIGRATIONS.
 SCHEMA = """
@@ -58,7 +58,42 @@ MIGRATIONS = [
     ALTER TABLE plans ADD COLUMN title TEXT DEFAULT '';
     CREATE TABLE plan_unplaced (date TEXT NOT NULL, position INTEGER NOT NULL, task_id TEXT NOT NULL);
     """,
+    # 5 (step 2.3, D5): logged study time as append-only user rows. A task's done_minutes is
+    # their sum; the tasks.done_minutes column (nothing ever logged to it) is no longer read.
+    """
+    CREATE TABLE progress (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL, minutes INTEGER NOT NULL,
+      note TEXT NOT NULL DEFAULT '', logged_at TEXT NOT NULL,
+      source TEXT NOT NULL CHECK (source IN ('mcp', 'cli'))
+    );
+    CREATE INDEX progress_task ON progress (task_id);
+    """,
+    # 6 (step 2.4): internship listings.
+    """
+    CREATE TABLE jobs (
+      id TEXT PRIMARY KEY, source TEXT NOT NULL, company TEXT NOT NULL, title TEXT NOT NULL,
+      location TEXT NOT NULL DEFAULT '', remote INTEGER NOT NULL DEFAULT 0,
+      url TEXT NOT NULL DEFAULT '', season TEXT NOT NULL DEFAULT '', posted_at TEXT,
+      first_seen TEXT NOT NULL, score INTEGER, reason TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX jobs_first_seen ON jobs (first_seen);
+    """,
+    # 7 (step 2.6): company job boards to check, and when each was last checked.
+    """
+    CREATE TABLE job_boards (
+      provider TEXT NOT NULL, board TEXT NOT NULL, company TEXT NOT NULL DEFAULT '',
+      added_at TEXT NOT NULL, last_checked TEXT, PRIMARY KEY (provider, board)
+    );
+    """,
+    # 8 (step 2.7): eligibility marks from the job lists, comma separated.
+    "ALTER TABLE jobs ADD COLUMN flags TEXT NOT NULL DEFAULT '';",
+    # 9 (step 2.8): the scout's first-pass verdict, so a listing is only sent once.
+    "ALTER TABLE jobs ADD COLUMN screen TEXT NOT NULL DEFAULT '';",
+    # 10 (step 2.10): each day's internship list as it was shown, merged flags and all.
+    "CREATE TABLE internship_lists (date TEXT PRIMARY KEY, data TEXT NOT NULL);",
 ]
+
+PROGRESS_MINUTES = (1, 600)  # one entry: at least a minute, at most ten hours
 
 # Task fields compared for change detection.
 TRACKED = ("title", "due", "points", "submitted")
@@ -82,6 +117,10 @@ class Store:
     def __init__(self, path: str = "compass.db"):
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
+        # The MCP server keeps a connection open while `compass brief` writes: WAL lets them
+        # overlap, and a blocked writer waits instead of failing. (:memory: ignores WAL.)
+        self.db.execute("PRAGMA busy_timeout = 5000")
+        self.db.execute("PRAGMA journal_mode = WAL")
         self.db.executescript(SCHEMA)
         self._migrate()
 
@@ -160,6 +199,28 @@ class Store:
             "SELECT task_id, minutes FROM estimate_overrides ORDER BY created_at, id")
         return {r["task_id"]: r["minutes"] for r in rows}
 
+    def add_progress(self, task_id: str, minutes: int, note: str, source: str,
+                     now: datetime) -> str:
+        """Record time spent on a task (user data, D5). Append-only. Returns the new row's ID."""
+        low, high = PROGRESS_MINUTES
+        if not low <= minutes <= high:
+            raise ValueError(f"minutes must be from {low} to {high}: {minutes}")
+        if source not in ("mcp", "cli"):
+            raise ValueError(f"unknown progress source: {source!r}")
+        if self.db.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone() is None:
+            raise KeyError(f"unknown task: {task_id}")
+        row_id = uuid.uuid4().hex
+        self.db.execute(
+            "INSERT INTO progress (id, task_id, minutes, note, logged_at, source)"
+            " VALUES (?,?,?,?,?,?)", (row_id, task_id, minutes, note, _iso(now), source))
+        self.db.commit()
+        return row_id
+
+    def get_done_minutes(self) -> dict[str, int]:
+        """Total logged minutes per task."""
+        rows = self.db.execute("SELECT task_id, SUM(minutes) AS total FROM progress GROUP BY task_id")
+        return {r["task_id"]: r["total"] for r in rows}
+
     def set_auto_estimate(self, task_id: str, minutes: int) -> None:
         """Set the automatic estimate. Manual overrides are separate and untouched."""
         self.db.execute("UPDATE tasks SET est_minutes=? WHERE id=?", (minutes, task_id))
@@ -171,13 +232,14 @@ class Store:
         else:
             rows = self.db.execute("SELECT * FROM tasks WHERE source=?", (source,))
         overrides = self.get_overrides()
+        done = self.get_done_minutes()
         out = []
         for r in rows:
             est = overrides.get(r["id"], r["est_minutes"])
             out.append(Task(
                 id=r["id"], title=r["title"], source=r["source"], course=r["course"],
                 due=_dt(r["due"]), points=r["points"], est_minutes=est,
-                done_minutes=r["done_minutes"], submitted=bool(r["submitted"]), url=r["url"],
+                done_minutes=done.get(r["id"], 0), submitted=bool(r["submitted"]), url=r["url"],
                 missing=bool(r["missing"])))
         return out
 
@@ -242,6 +304,95 @@ class Store:
                   title=r["title"] or "", task_id=r["task_id"])
             for r in rows])
 
+    def upsert_job(self, job: Job, now: datetime) -> bool:
+        """Insert or refresh a listing. True when it's new.
+
+        A new listing gets `first_seen = now`. Seeing it again refreshes what the source says but
+        keeps `first_seen`, the scout's verdict, score and reason, and the earliest `posted_at`
+        known, so a re-listed or re-parsed date never makes an old listing look fresh.
+        """
+        with self.db:
+            return self._upsert_job(job, now)
+
+    def upsert_jobs(self, jobs: list[Job], now: datetime) -> int:
+        """`upsert_job` for many listings in one transaction. Returns how many were new."""
+        with self.db:
+            return sum(self._upsert_job(job, now) for job in jobs)
+
+    def _upsert_job(self, job: Job, now: datetime) -> bool:
+        row = self.db.execute("SELECT posted_at FROM jobs WHERE id=?", (job.id,)).fetchone()
+        posted = _iso(job.posted_at)
+        if row is None:
+            self.db.execute(
+                "INSERT INTO jobs (id, source, company, title, location, remote, url, season,"
+                " posted_at, first_seen, score, reason, flags, screen)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (job.id, job.source, job.company, job.title, job.location, int(job.remote),
+                 job.url, job.season, posted, _iso(now), job.score, job.reason,
+                 ",".join(job.flags), job.screen))
+        else:
+            known = [p for p in (row["posted_at"], posted) if p]
+            earliest = min(known, key=_dt) if known else None
+            self.db.execute(
+                "UPDATE jobs SET source=?, company=?, title=?, location=?, remote=?, url=?,"
+                " season=?, posted_at=?, flags=? WHERE id=?",
+                (job.source, job.company, job.title, job.location, int(job.remote), job.url,
+                 job.season, earliest, ",".join(job.flags), job.id))
+        return row is None
+
+    def get_jobs(self, since: datetime) -> list[Job]:
+        """Listings first seen at or after `since`, newest first."""
+        rows = self.db.execute(
+            "SELECT * FROM jobs WHERE first_seen >= ? ORDER BY first_seen DESC, id", (_iso(since),))
+        return [Job(id=r["id"], source=r["source"], company=r["company"], title=r["title"],
+                    location=r["location"], remote=bool(r["remote"]), url=r["url"],
+                    season=r["season"], posted_at=_dt(r["posted_at"]),
+                    first_seen=_dt(r["first_seen"]), score=r["score"], reason=r["reason"],
+                    screen=r["screen"],
+                    flags=r["flags"].split(",") if r["flags"] else [])
+                for r in rows]
+
+    def save_judgements(self, jobs: list[Job]) -> None:
+        """Store the scout's verdict, score and reason on listings that are already saved."""
+        with self.db:
+            self.db.executemany(
+                "UPDATE jobs SET screen=?, score=?, reason=? WHERE id=?",
+                [(j.screen, j.score, j.reason, j.id) for j in jobs])
+
+    def save_internships(self, day: date, found: Internships) -> None:
+        """Replace the internship list for `day`."""
+        _iso(found.selected_at)  # refuses a naive time, like every other write
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO internship_lists VALUES (?,?)",
+                            (day.isoformat(), found.model_dump_json()))
+
+    def get_internships(self, day: date) -> Internships | None:
+        row = self.db.execute(
+            "SELECT data FROM internship_lists WHERE date=?", (day.isoformat(),)).fetchone()
+        return Internships.model_validate_json(row["data"]) if row else None
+
+    def add_job_boards(self, boards: list[JobBoard], now: datetime) -> int:
+        """Add boards that aren't known yet. Known ones are left as they are. Returns how many."""
+        with self.db:
+            return sum(self.db.execute(
+                "INSERT OR IGNORE INTO job_boards (provider, board, company, added_at)"
+                " VALUES (?,?,?,?)", (b.provider, b.board, b.company, _iso(now))).rowcount
+                for b in boards)
+
+    def get_job_boards(self, limit: int | None = None) -> list[JobBoard]:
+        """Boards in the order to check them: never checked first, then the longest ago."""
+        rows = self.db.execute(
+            "SELECT * FROM job_boards ORDER BY last_checked IS NOT NULL, last_checked, board,"
+            " provider LIMIT ?", (-1 if limit is None else limit,))
+        return [JobBoard(provider=r["provider"], board=r["board"], company=r["company"],
+                         last_checked=_dt(r["last_checked"])) for r in rows]
+
+    def mark_boards_checked(self, boards: list[JobBoard], now: datetime) -> None:
+        with self.db:
+            self.db.executemany(
+                "UPDATE job_boards SET last_checked=? WHERE provider=? AND board=?",
+                [(_iso(now), b.provider, b.board) for b in boards])
+
     def log_llm_call(self, agent: str, model: str, input_tokens: int, output_tokens: int,
                      cost: float, cache_hit: bool, ts: datetime) -> None:
         self.db.execute("INSERT INTO llm_calls VALUES (?,?,?,?,?,?,?)",
@@ -254,6 +405,14 @@ class Store:
             "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM llm_calls"
             " WHERE agent=? AND ts >= ?", (agent, _iso(since))).fetchone()
         return int(row[0])
+
+    def llm_cost_since(self, since: datetime, agents: tuple[str, ...]) -> float:
+        """What those agents have cost since `since`, in USD."""
+        marks = ",".join("?" * len(agents))
+        row = self.db.execute(
+            f"SELECT COALESCE(SUM(cost), 0) FROM llm_calls WHERE agent IN ({marks}) AND ts >= ?",
+            (*agents, _iso(since))).fetchone()
+        return float(row[0])
 
     def log_run(self, workflow: str, started: datetime, finished: datetime, status: str,
                 errors: str = "") -> None:

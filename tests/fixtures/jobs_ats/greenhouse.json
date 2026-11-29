@@ -1,0 +1,20 @@
+{
+  "jobs": [
+    {"id": 101, "title": "Software Engineer Intern", "company_name": "Acme Careers page",
+     "location": {"name": "Remote - US"}, "first_published": "2026-11-27T22:30:00-05:00",
+     "updated_at": "2026-11-28T09:00:00-05:00",
+     "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/101?utm_source=x"},
+    {"id": 102, "title": "  Data   Internship, Summer 2027 ", "location": {"name": "Austin, TX"},
+     "first_published": null, "updated_at": "2026-11-20T10:00:00Z",
+     "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/102"},
+    {"id": 103, "title": "Internal Tools Engineer", "location": {"name": "Austin, TX"},
+     "first_published": "2026-11-28T10:00:00Z",
+     "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/103"},
+    {"id": 104, "title": "International Sales Lead", "location": null,
+     "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/104"},
+    {"id": 105, "title": "Hardware Intern", "location": null, "first_published": null,
+     "absolute_url": "https://job-boards.greenhouse.io/acme/jobs/105"},
+    {"id": 106, "title": "Bad Link Intern", "absolute_url": "javascript:alert(1)"}
+  ],
+  "meta": {"total": 6}
+}

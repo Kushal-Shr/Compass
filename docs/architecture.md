@@ -22,7 +22,7 @@ The same picture in text, for terminals and Claude Code:
 
 ```
                  ┌────────────────────────── connectors/ ───────────────────────────┐
-                 │ canvas   gcal   jobs_github  jobs_ats  jobs_google  jobs_web     │
+                 │ canvas   gcal   jobs_github  jobs_ats  jobs_google               │
                  │ outlook  canvas_files  overleaf   demo                           │
                  └───────────────┬──────────────────────────────────────────────────┘
                                  │ SourceResult(tasks, events, jobs, emails, error)
@@ -43,7 +43,7 @@ The same picture in text, for terminals and Claude Code:
      ┌───────────┼─────────────────┬────────────────────┐
     cli.py   outputs/brief.py   outputs/dashboard.py   mcp/server.py ──▶ Claude Projects
                                                          ▲                  (mentors)
-                                   log_progress ─────────┘  the only write path from a chat
+                                   log_* tools ──────────┘  the only write path from a chat
 ```
 
 Compass plans. The Claude Projects mentor. Compass has no chat of its own. Projects reach it only through the MCP tools.
@@ -59,7 +59,7 @@ Dependencies point one way: down this table. A module may import from rows below
 | Read side | `views.py`, `outputs/brief.py` | Build read models (`BriefData`, a course's plan, due soon) | store, engine, models | write to the store |
 | Outside writes | `actions/` | Calendar, delivery, Overleaf push | gate, models, config | run without the gate |
 | Language | `agents/` | Prompt, call, verify, fall back | `agents/llm.py`, models, config | touch the store directly (only `llm.py` logs to `llm_calls`) |
-| Data in | `connectors/` | Fetch, page through results, convert to local time, map to models | models, config, `requests`, `agents/llm.py` (only `jobs_web` and alert parsing) | touch the store, read env or `config.yaml` |
+| Data in | `connectors/` | Fetch, page through results, convert to local time, map to models | models, config, `requests`, `agents/llm.py` (only alert parsing) | touch the store, read env or `config.yaml` |
 | Logic | `engine/` | Dates, slots, scores, filters, grades | models, config | do I/O, call `datetime.now()`, call Claude |
 | Persistence | `store.py` | SQLite schema, migrations, typed reads and writes | models | contain rules beyond change detection |
 | Base | `models.py`, `config.py`, `demo.py` | Pydantic models, settings, fake data | stdlib, pydantic (plus pyyaml and python-dotenv in `config.py` only) | anything in `compass` above them |
@@ -112,7 +112,7 @@ One result type for every source keeps the orchestrator's loop the same: fetch i
 3. **Estimate.** Automatic estimates for tasks without an override.
 4. **Plan.** `rank` → `free_gaps` → `plan_day` → `save_plan`.
 5. **Warnings** for the next 14 days.
-6. **Jobs** (phase 2+): upsert, `dedupe` → `filter_jobs` → scout (only unscored jobs) → `select_daily`.
+6. **Jobs** (phase 2+): upsert, `dedupe` → `filter_jobs` → scout (only unscored jobs) → `select_daily` → save the day's list. The job sources are fetched while step 1 runs, and a failure here never stops the brief.
 7. **Write.** `BriefData` is built by `views.py`. The writer agent writes the brief, and code checks it. Any failure falls back to `render_template`.
 8. **Save** `briefs/YYYY-MM-DD.md`, log one `runs` row, then (later phases) `compass check` and `compass deliver`.
 
@@ -134,8 +134,10 @@ Each one is a function in `orchestrator.py` wrapped the same way: start time, tr
 | `tasks`, `events`, `changes`, `plans`, `runs`, `llm_calls` | 0 | pipeline | derived from sources |
 | `progress` | 2.3 | **user** | append-only, UUID |
 | `jobs`, `job_boards` | 2.4, 2.6 | pipeline | derived |
+| `internship_lists` | 2.10 | pipeline | derived: each day's picks as shown |
 | `estimate_overrides` | D5 | **user** | append-only, UUID, latest wins |
 | `job_sources`, `api_usage` | 4.1, 4.2 | pipeline | derived |
+| `job_finds` | 4.3 (D8) | **user** | append-only, UUID, logged from a chat |
 | `application_events` | 4.8 (D5) | **user** | append-only, UUID. The current status is the latest row |
 | `emails` | 5.2 | pipeline | derived, snippets only |
 | `audit` | 7.1 | gate | append-only |
@@ -166,10 +168,9 @@ prepare (code)  →  llm.call (one module)  →  verify (code)  →  fallback (c
 
 | Agent | Tier | Step | Code checks the output by | On failure |
 |---|---|---|---|---|
-| `writer` | Sonnet | 1.14 | Every due task and selected job appears by title, and missing ones are appended | Template brief |
+| `writer` | Sonnet | 1.14 | Every due task appears by title, and missing ones are appended. Code writes the internship section itself (2.9) | Template brief |
 | `scout_filter` | Haiku | 2.8 | Schema. The result is saved on the job, so it's never re-sent | Job stays unscored |
 | `scout` | Sonnet | 2.8 | Schema. `select_daily` picks in code and never pads | Fewer jobs, with a note |
-| `jobs_web` | Sonnet + web search | 4.3 | Drops listings with no date or a bad URL | Source skipped |
 | `tailor` | Sonnet | 4.5 | Truthfulness diff (numbers, employers, technologies), preamble byte-identical | Bullet reverted |
 | `cover` | Sonnet (Opus with `--best`) | 4.7 | Claims must come from the profile or resume | Flagged |
 | `inbox` | Haiku | 5.3 | Labels from a fixed set. Dates parsed by code. Cached by message ID | `fyi` |
@@ -185,7 +186,7 @@ Model IDs and daily budgets live in `config.yaml` under `models:` and `budgets:`
 |---|---|---|---|
 | CLI | terminal | estimates, progress, applications (all as user rows) | 1.9 |
 | Brief | Markdown file, later email or push | nothing | 1.9, 5.7 |
-| Dashboard | FastAPI on `127.0.0.1`, later hosted behind login | nothing | 2.10, 6.9 |
+| Dashboard | FastAPI on `127.0.0.1` (other `Host` headers refused), later hosted behind login | nothing | 2.10, 6.9 |
 | MCP server | stdio (Claude Desktop), later HTTPS with OAuth | `log_*` tools only, to append-only user tables | 2.1, 6.3 |
 
 `compass mcp --demo` and `compass dashboard --demo` run the morning workflow into an in-memory database at `DEMO_TODAY` on startup, so they have a plan to serve.
@@ -232,3 +233,4 @@ These aren't in `plan/README.md` yet. Each one says which step it lands in.
 - **D5. User data is append-only rows with UUIDs**: `progress`, `estimate_overrides`, `application_events`, `habit_log`. `compass sync` carries all of them, not just `progress`. *Lands in 1.4 (overrides), 3.3 (sync), and 4.8 (applications).*
 - **D6. The write gate comes earlier**, at the first outside write (4.6, the Overleaf push), not 7.1. That way 4.6 and 5.7 don't build their own `write`/`enabled` flags only to replace them later.
 - **D7. The MCP write rule** becomes "only `log_*` tools write, and only to append-only user tables". 9.3 adds `log_habit`, which contradicts "`log_progress` is the only tool that writes".
+- **D8. Heavy tasks you start yourself run in Claude chat** on the Pro plan, not through the API: the internship web search (4.3) and browser help with applications (4.10). Chats reach Compass only through MCP tools, so code still validates what they log. Unattended runs keep using `agents/llm.py`. Compass never submits an application: you do. *Lands in 4.3 and 4.10.*

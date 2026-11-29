@@ -1,4 +1,5 @@
-"""Settings. The only module that reads `config.yaml`, `.env` or environment variables.
+"""Settings. The only module that reads `config.yaml`, `profile.yaml`, `.env` or environment
+variables.
 
 Entry points call `load_config()` and `load_env()` once and pass the results down.
 """
@@ -8,7 +9,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from datetime import time
+from datetime import date, time
 from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -79,6 +80,15 @@ class Planner(_Section):
         return self
 
 
+Repo = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")]
+
+
+class Jobs(_Section):
+    github_repos: list[Repo] = []  # "owner/name" of public internship lists
+    max_boards_per_run: int = Field(150, gt=0)  # Greenhouse and Lever boards, oldest first
+    min_score: int = Field(60, ge=0, le=100)  # listings scoring lower aren't picked for the day
+
+
 class Config(_Section):
     timezone: str
     day_window: DayWindow
@@ -87,6 +97,7 @@ class Config(_Section):
     calendars: list[str] = Field(min_length=1)
     models: dict[str, str]  # agent name -> model ID
     budgets: dict[str, int] = {}  # agent name -> daily token budget (input + output)
+    jobs: Jobs = Jobs()
 
     @field_validator("budgets")
     @classmethod
@@ -114,6 +125,29 @@ def load_config(path: str | Path = "config.yaml") -> Config:
     with open(path, encoding="utf-8") as f:
         data = yaml.safe_load(f) or {}
     return Config.model_validate(data)
+
+
+Text = Annotated[str, Field(min_length=1)]
+
+
+class Profile(_Section):
+    """The user as a job candidate (`profile.yaml`, git-ignored). The scout agent sends Claude
+    everything but `graduation` and `work_authorization`."""
+
+    roles: list[Text] = Field(min_length=1)
+    locations: list[Text] = Field(min_length=1)
+    season: Text                 # e.g. "Summer 2027"
+    season_until: date           # the last day that season is searched
+    graduation: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")  # quoted "YYYY-MM"
+    work_authorization: Text
+    skills: list[Text] = Field(min_length=1)
+    experience: list[Text] = Field(min_length=1)
+
+
+def load_profile(path: str | Path = "profile.yaml") -> Profile:
+    with open(path, encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    return Profile.model_validate(data)
 
 
 class Secrets(BaseModel):

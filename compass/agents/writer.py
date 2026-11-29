@@ -7,7 +7,8 @@ prepare (code)  ->  llm.call("writer")  ->  verify (code)  ->  fallback (code)
 - Verify: every clock time in the reply must appear in the data, or the whole reply is rejected.
   Every task due in the window must appear by title; any that don't are added under "Also due".
 - Fall back to `render_template` with a one-line note on any LLM error (including the budget).
-- Code adds the title line and the source-status lines itself, so they're always there.
+- Code adds the title line, the source-status lines and the internship section itself, so
+  they're always there. The listings never go to the writer: the scout has already judged them.
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ from typing import Literal
 from pydantic import BaseModel
 
 from ..outputs.brief import (
-    BriefData, _day, _dur, _until, change_lines, due_line, header_lines, render_template,
+    BriefData, day_label, duration, _until, change_lines, due_line, header_lines, internship_lines,
+    render_template,
 )
 from .llm import LLM, LLMError
 
@@ -72,10 +74,14 @@ def prompt_data(data: BriefData) -> dict:
     due = []
     for t in data.due:
         local = t.due.astimezone(tz)
+        if t.remaining_minutes:
+            work_left = duration(t.remaining_minutes)
+        else:
+            work_left = "none left on the estimate" if t.done_minutes else "not estimated"
         item = {"title": t.title, "course": t.course,
-                "due": f"{_day(local.date())} {local:%H:%M}",
+                "due": f"{day_label(local.date())} {local:%H:%M}",
                 "when": "overdue" if t.due <= data.now else _until(t.due, data.now),
-                "work_left": _dur(t.remaining_minutes) if t.remaining_minutes else "not estimated"}
+                "work_left": work_left}
         if t.missing:
             item["missing_from_last_fetch"] = True
         due.append(item)
@@ -83,7 +89,7 @@ def prompt_data(data: BriefData) -> dict:
         "today": f"{data.date:%A}, {data.date:%B} {data.date.day}",
         "now": f"{data.now.astimezone(tz):%H:%M}",
         "plan": plan,
-        "study_total": _dur(study) if study else "",
+        "study_total": duration(study) if study else "",
         "didnt_fit": [data.titles.get(i, i) for i in data.plan.unplaced],
         "due": due,
         "changes": [line.replace("**", "") for line in change_lines(data)],
@@ -122,6 +128,8 @@ def write_brief(data: BriefData, llm: LLM) -> Written:
     if missing:
         text += "\n## Also due\n\n" + "\n".join(due_line(t, data) for t in missing) + "\n"
         note = f"{len(missing)} due item(s) were missing from Claude's brief and were appended"
+    if jobs := internship_lines(data):
+        text += "\n" + "\n".join(jobs)
     return Written(text=text, by="claude", note=note)
 
 

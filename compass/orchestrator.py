@@ -7,24 +7,29 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from pydantic import BaseModel
 
 from .agents.llm import LLM
+from .agents.scout import TARGET, Scouted, scout, select_daily
 from .agents.writer import write_brief
-from .config import Config, Secrets
+from .config import Config, Profile, Secrets
 from .connectors.base import Source, SourceResult
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalSource
+from .connectors.jobs_ats import AtsJobsSource, board_from_url
 from .engine.estimate import auto_estimates
+from .engine.jobs import dedupe, filter_jobs
 from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
 from .engine.warnings import Warning, check
-from .models import Change, DayPlan, Event, Task
-from .outputs.brief import BriefData, due_soon, render_template, save_brief
+from .models import Change, DayPlan, Event, Internships, Job, JobBoard, Task
+from .outputs.brief import BriefData, render_template, save_brief
 from .store import Store
+from .views import due_soon
 
 FETCH_PAST_DAYS = 7    # fetch a week back, so recently overdue work is seen
 FETCH_AHEAD_DAYS = 14
@@ -81,6 +86,93 @@ def fetch_all(sources: Sequence[Source], start: datetime, end: datetime) -> list
         return list(pool.map(one, sources))
 
 
+def collect_job_boards(store: Store, now: datetime) -> int:
+    """Add the boards behind stored apply links to the watch list. Returns how many are new."""
+    found: dict[tuple[str, str], JobBoard] = {}
+    for job in store.get_jobs(datetime.min.replace(tzinfo=timezone.utc)):
+        if key := board_from_url(job.url):
+            found.setdefault(key, JobBoard(provider=key[0], board=key[1], company=job.company))
+    return store.add_job_boards(list(found.values()), now)
+
+
+class JobsRun(BaseModel):
+    results: list[SourceResult]  # the lists, then the company boards
+    new: int                     # listings not seen before
+    boards_known: int
+    boards_checked: int
+    problems: list[str] = []     # what couldn't be read, one line each
+    lists_complete: bool = False  # every GitHub list was read
+
+
+def fetch_jobs(github: Source, ats: Callable[[list[JobBoard]], AtsJobsSource], store: Store,
+               config: Config, now: datetime) -> JobsRun:
+    """Save the lists' listings, then check the company boards their links point to.
+
+    `ats` builds the board source from the boards due for a check. A failed source adds nothing.
+    """
+    [listed] = fetch_all([github], now, now)
+    new = store.upsert_jobs(listed.jobs, now) if listed.ok else 0
+    collect_job_boards(store, now)
+    source = ats(store.get_job_boards(limit=config.jobs.max_boards_per_run))
+    [boards] = fetch_all([source], now, now)
+    if boards.ok:
+        new += store.upsert_jobs(boards.jobs, now)
+    store.mark_boards_checked(source.attempted, now)
+    problems = [f"{r.source} ({r.error})" for r in (listed, boards) if not r.ok]
+    bad_lists = [s for s in getattr(github, "last_stats", []) if s.error]
+    if listed.ok:  # some lists failed, not all
+        problems += [f"github list {s.repo} ({s.error})" for s in bad_lists]
+    if stopped := getattr(source, "stopped", ""):
+        problems.append(f"company boards ({stopped})")
+    return JobsRun(results=[listed, boards], new=new, boards_known=len(store.get_job_boards()),
+                   boards_checked=len(source.attempted), problems=problems,
+                   lists_complete=listed.ok and not bad_lists)
+
+
+def scout_listings(jobs: Sequence[Job], store: Store, profile: Profile, llm: LLM,
+                   progress: Callable[[str], None] = lambda _: None) -> Scouted:
+    """Have the scout judge the listings it hasn't yet, saving its answers as they arrive."""
+    return scout(jobs, profile, llm, save=store.save_judgements, progress=progress)
+
+
+@dataclass(frozen=True)
+class JobSearch:
+    """What the morning run needs to find internships."""
+    github: Source
+    ats: Callable[[list[JobBoard]], AtsJobsSource]
+    profile: Profile
+    llm: LLM | None = None  # None: no Claude calls, so only already-scored listings are picked
+
+
+def find_internships(search: JobSearch, store: Store, config: Config, now: datetime,
+                     progress: Callable[[str], None] = lambda _: None,
+                     ) -> tuple[Internships, list[str]]:
+    """Fetch, filter, score, pick and save today's listings. Also returns what couldn't be fetched.
+
+    If a source fails, its saved listings are still used. When every GitHub list was read, a
+    saved list entry that's no longer on any of them has closed, so it isn't picked.
+    """
+    progress("Checking the internship lists and company boards (about a minute)...")
+    run = fetch_jobs(search.github, search.ats, store, config, now)
+    saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    if run.lists_complete:
+        listed = {j.id for j in run.results[0].jobs}
+        saved = [j for j in saved if j.source != "github" or j.id in listed]
+    recent = filter_jobs(dedupe(saved), search.profile, now.astimezone(config.tz))
+    notes: list[str] = []
+    if search.llm is not None:
+        scouted = scout_listings(recent, store, search.profile, search.llm, progress)
+        recent, notes = scouted.jobs, scouted.notes
+    low = config.jobs.min_score
+    qualified = select_daily(recent, low, target=(0, len(recent)))  # without the cap
+    found = Internships(
+        picks=qualified[:TARGET[1]], qualified=len(qualified), min_score=low, wanted=TARGET[0],
+        unscored=sum(j.score is None and j.screen != "drop" for j in recent),
+        notes=notes, selected_at=now)
+    store.save_internships(now.astimezone(config.tz).date(), found)
+    return found, run.problems
+
+
 class Refresh(BaseModel):
     """Everything one fetch-merge-estimate-plan-warn pass produced."""
     results: list[SourceResult]
@@ -96,12 +188,20 @@ class Refresh(BaseModel):
         return [f"{r.source} ({r.error})" for r in self.results if not r.ok]
 
 
+def _window(now: datetime) -> tuple[datetime, datetime]:
+    return now - timedelta(days=FETCH_PAST_DAYS), now + timedelta(days=FETCH_AHEAD_DAYS)
+
+
 def refresh(sources: Sequence[Source], store: Store, config: Config, now: datetime,
             notes: Sequence[str] = ()) -> Refresh:
     """Fetch, merge (main thread), estimate, plan today and check warnings. Saves today's plan."""
-    window = (now - timedelta(days=FETCH_PAST_DAYS), now + timedelta(days=FETCH_AHEAD_DAYS))
-    results = fetch_all(sources, *window)
+    return _plan_day(fetch_all(sources, *_window(now)), store, config, now, notes)
 
+
+def _plan_day(results: list[SourceResult], store: Store, config: Config, now: datetime,
+              notes: Sequence[str]) -> Refresh:
+    """Everything in `refresh` after the fetch."""
+    window = _window(now)
     changes: list[Change] = []
     for r in results:
         if not r.ok:
@@ -119,18 +219,22 @@ def refresh(sources: Sequence[Source], store: Store, config: Config, now: dateti
                    warnings=warnings, notes=list(notes))
 
 
-def brief_data(r: Refresh, config: Config, now: datetime) -> BriefData:
+def brief_data(r: Refresh, config: Config, now: datetime,
+               internships: Internships | None = None,
+               job_errors: Sequence[str] = ()) -> BriefData:
     return BriefData(
         date=r.plan.date, now=now, timezone=config.timezone, plan=r.plan,
-        due=due_soon(r.tasks, now), changes=r.changes, warnings=r.warnings, errors=r.errors,
-        notes=r.notes, titles={t.id: t.title for t in r.tasks},
+        due=due_soon(r.tasks, now), changes=r.changes, warnings=r.warnings,
+        errors=r.errors + list(job_errors), notes=r.notes,
+        titles={t.id: t.title for t in r.tasks}, jobs=internships,
     )
 
 
 def morning(sources: Sequence[Source], store: Store, config: Config, now: datetime,
             brief_dir: Path | str = "briefs",
             clock: Callable[[], datetime] | None = None, notes: Sequence[str] = (),
-            llm: LLM | None = None) -> Path:
+            llm: LLM | None = None, jobs: JobSearch | None = None,
+            progress: Callable[[str], None] = lambda _: None) -> Path:
     """The morning run: refresh, render the brief, save it, and log one `runs` row.
 
     The run is `ok`, `partial` (some source failed or wasn't configured) or `failed` (the pipeline
@@ -139,20 +243,37 @@ def morning(sources: Sequence[Source], store: Store, config: Config, now: dateti
 
     With `llm`, the writer agent writes the brief, falling back to the template on any LLM
     error (the run is then `partial`). Without it, the template is used.
+
+    With `jobs`, internships are searched while the other sources are fetched. Nothing that goes
+    wrong there stops the brief: it's noted, and the run is `partial`.
     """
     def finish(status: str, errors: str) -> None:
         store.log_run("morning", now, clock() if clock else now, status, errors)
 
     try:
-        r = refresh(sources, store, config, now, notes)
-        data = brief_data(r, config, now)
+        internships, job_errors = None, []
+        # The other sources fetch in the background. Everything that uses the store stays here.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fetching = pool.submit(fetch_all, sources, *_window(now))
+            if jobs is not None:
+                try:
+                    internships, job_errors = find_internships(jobs, store, config, now, progress)
+                except Exception as exc:  # noqa: BLE001 - the study plan matters more
+                    job_errors = [f"internships ({_error_text(exc)})"]
+            results = fetching.result()
+        r = _plan_day(results, store, config, now, notes)
+        data = brief_data(r, config, now, internships, job_errors)
+        if llm is not None:
+            progress("Writing the brief...")
         written = write_brief(data, llm) if llm is not None else None
         text = written.text if written else render_template(data)
         path = save_brief(text, r.plan.date, brief_dir)
     except Exception as exc:
         finish("failed", _error_text(exc))
         raise
-    problems = r.errors + r.notes
+    problems = data.errors + r.notes
+    if internships:
+        problems += [f"scout ({note})" for note in internships.notes]
     if written and written.by == "template":
         problems.append(f"writer ({written.note})")
     info = [f"writer ({written.note})"] if written and written.by == "claude" and written.note else []

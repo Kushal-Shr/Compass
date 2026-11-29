@@ -5,7 +5,8 @@ from compass.connectors.demo import DemoSource
 from compass.demo import DEMO_TODAY, demo_tasks
 from compass.models import Change
 from compass.orchestrator import brief_data, refresh
-from compass.outputs.brief import due_soon, render_template, save_brief
+from compass.outputs.brief import render_template, save_brief
+from compass.views import due_soon
 from compass.store import Store
 
 NOW = DEMO_TODAY

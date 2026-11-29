@@ -100,3 +100,9 @@ def test_event_flags_round_trip():
     assert s.get_events() == [e]
     [back] = s.get_events()
     assert back.all_day is True and back.busy is False
+
+
+def test_file_database_uses_wal_and_waits_when_locked(tmp_path):
+    store = Store(str(tmp_path / "compass.db"))
+    assert store.db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert store.db.execute("PRAGMA busy_timeout").fetchone()[0] == 5000

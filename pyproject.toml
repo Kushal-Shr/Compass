@@ -10,16 +10,19 @@ dependencies = [
   "python-dotenv",
   "google-api-python-client",
   "google-auth-oauthlib",
+  "mcp>=2,<3",
+  "fastapi",
+  "uvicorn",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "pre-commit"]
+dev = ["pytest", "pre-commit", "httpx2"]
 
 [project.scripts]
 compass = "compass.cli:main"
 
-[tool.setuptools]
-packages = ["compass", "compass.connectors", "compass.engine", "compass.agents", "compass.outputs"]
+[tool.setuptools.packages.find]
+include = ["compass*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

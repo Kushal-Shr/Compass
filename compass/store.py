@@ -4,7 +4,7 @@ import sqlite3
 import uuid
 from datetime import date, datetime, timezone
 
-from .models import Block, Change, DayPlan, Event, Job, JobBoard, Task
+from .models import Block, Change, DayPlan, Event, Internships, Job, JobBoard, Task
 
 # Version 0. Never edit: later changes go in MIGRATIONS.
 SCHEMA = """
@@ -89,6 +89,8 @@ MIGRATIONS = [
     "ALTER TABLE jobs ADD COLUMN flags TEXT NOT NULL DEFAULT '';",
     # 9 (step 2.8): the scout's first-pass verdict, so a listing is only sent once.
     "ALTER TABLE jobs ADD COLUMN screen TEXT NOT NULL DEFAULT '';",
+    # 10 (step 2.10): each day's internship list as it was shown, merged flags and all.
+    "CREATE TABLE internship_lists (date TEXT PRIMARY KEY, data TEXT NOT NULL);",
 ]
 
 PROGRESS_MINUTES = (1, 600)  # one entry: at least a minute, at most ten hours
@@ -356,6 +358,18 @@ class Store:
             self.db.executemany(
                 "UPDATE jobs SET screen=?, score=?, reason=? WHERE id=?",
                 [(j.screen, j.score, j.reason, j.id) for j in jobs])
+
+    def save_internships(self, day: date, found: Internships) -> None:
+        """Replace the internship list for `day`."""
+        _iso(found.selected_at)  # refuses a naive time, like every other write
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO internship_lists VALUES (?,?)",
+                            (day.isoformat(), found.model_dump_json()))
+
+    def get_internships(self, day: date) -> Internships | None:
+        row = self.db.execute(
+            "SELECT data FROM internship_lists WHERE date=?", (day.isoformat(),)).fetchone()
+        return Internships.model_validate_json(row["data"]) if row else None
 
     def add_job_boards(self, boards: list[JobBoard], now: datetime) -> int:
         """Add boards that aren't known yet. Known ones are left as they are. Returns how many."""

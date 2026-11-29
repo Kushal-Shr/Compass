@@ -26,8 +26,8 @@ from .engine.jobs import dedupe, filter_jobs
 from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
 from .engine.warnings import Warning, check
-from .models import Change, DayPlan, Event, Job, JobBoard, Task
-from .outputs.brief import BriefData, Internships, render_template, save_brief
+from .models import Change, DayPlan, Event, Internships, Job, JobBoard, Task
+from .outputs.brief import BriefData, render_template, save_brief
 from .store import Store
 from .views import due_soon
 
@@ -147,7 +147,7 @@ class JobSearch:
 def find_internships(search: JobSearch, store: Store, config: Config, now: datetime,
                      progress: Callable[[str], None] = lambda _: None,
                      ) -> tuple[Internships, list[str]]:
-    """Fetch, filter, score and pick today's listings. Also returns what couldn't be fetched.
+    """Fetch, filter, score, pick and save today's listings. Also returns what couldn't be fetched.
 
     If a source fails, its saved listings are still used. When every GitHub list was read, a
     saved list entry that's no longer on any of them has closed, so it isn't picked.
@@ -165,10 +165,12 @@ def find_internships(search: JobSearch, store: Store, config: Config, now: datet
         recent, notes = scouted.jobs, scouted.notes
     low = config.jobs.min_score
     qualified = select_daily(recent, low, target=(0, len(recent)))  # without the cap
-    return Internships(
+    found = Internships(
         picks=qualified[:TARGET[1]], qualified=len(qualified), min_score=low, wanted=TARGET[0],
         unscored=sum(j.score is None and j.screen != "drop" for j in recent),
-        notes=notes), run.problems
+        notes=notes, selected_at=now)
+    store.save_internships(now.astimezone(config.tz).date(), found)
+    return found, run.problems
 
 
 class Refresh(BaseModel):

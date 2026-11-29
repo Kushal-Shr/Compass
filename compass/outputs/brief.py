@@ -15,22 +15,11 @@ from pydantic import BaseModel
 
 from ..engine.jobs import DEFAULT_HOURS, group_by_age
 from ..engine.warnings import Warning
-from ..models import Change, DayPlan, Job, Task
+from ..models import Change, DayPlan, Internships, Job, Task
 from ..views import DUE_SOON_DAYS
 
 FLAG_TEXT = {"citizenship": "US citizenship required", "no_sponsorship": "no visa sponsorship",
              "advanced_degree": "advanced degree required"}
-
-
-class Internships(BaseModel):
-    """The day's internship list, as the scout and `select_daily` left it."""
-
-    picks: list[Job] = []    # best first
-    qualified: int = 0       # recent listings scoring high enough, including any past the cap
-    min_score: int
-    wanted: int              # fewer picks than this is worth saying
-    unscored: int = 0        # recent listings Claude hasn't judged yet
-    notes: list[str] = []    # what went wrong while scoring
 
 
 class BriefData(BaseModel):
@@ -53,14 +42,14 @@ class BriefData(BaseModel):
 
 # --- formatting helpers -------------------------------------------------------------------
 
-def _dur(minutes: int) -> str:
+def duration(minutes: int) -> str:
     h, m = divmod(int(minutes), 60)
     if not h:
         return f"{m} min"
     return f"{h} h" if not m else f"{h} h {m} min"
 
 
-def _day(d: date) -> str:
+def day_label(d: date) -> str:
     return f"{d:%a} {d:%b} {d.day}"
 
 
@@ -79,12 +68,30 @@ def _course(task: Task) -> str:
     return f" ({task.course})" if task.course else ""
 
 
-def _work(task: Task) -> str:
+def work_left(task: Task) -> str:
     if task.remaining_minutes:
-        return f"~{_dur(task.remaining_minutes)} of work left"
+        return f"~{duration(task.remaining_minutes)} of work left"
     if task.done_minutes:  # the estimate is used up, but it isn't submitted
-        return f"{_dur(task.done_minutes)} logged, none left on the estimate"
+        return f"{duration(task.done_minutes)} logged, none left on the estimate"
     return "no time estimated"
+
+
+def due_groups(tasks: list[Task], today: date, now: datetime,
+               tz: ZoneInfo) -> dict[str, list[Task]]:
+    """Tasks in due order under "Overdue", "Today, ...", "Tomorrow, ..." and then each day."""
+    groups: dict[str, list[Task]] = {}
+    for t in tasks:
+        local_day = t.due.astimezone(tz).date()
+        if t.due <= now:
+            key = "Overdue"
+        elif local_day == today:
+            key = f"Today, {day_label(local_day)}"
+        elif local_day == today + timedelta(days=1):
+            key = f"Tomorrow, {day_label(local_day)}"
+        else:
+            key = day_label(local_day)
+        groups.setdefault(key, []).append(t)
+    return groups
 
 
 def _change_line(c: Change, data: BriefData) -> str:
@@ -94,7 +101,7 @@ def _change_line(c: Change, data: BriefData) -> str:
         if not iso:
             return "none"
         dt = datetime.fromisoformat(iso).astimezone(data.tz)
-        return f"{_day(dt.date())} {dt:%H:%M}"
+        return f"{day_label(dt.date())} {dt:%H:%M}"
 
     if c.field == "due":
         return f"**{title}**: due date moved from {local(c.old)} to {local(c.new)}."
@@ -132,10 +139,10 @@ def change_lines(data: BriefData) -> list[str]:
 
 def due_line(t: Task, data: BriefData) -> str:
     due_local = t.due.astimezone(data.tz)
-    when = (f"was due {_day(due_local.date())} {due_local:%H:%M}" if t.due <= data.now
-            else f"due {_day(due_local.date())} {due_local:%H:%M} ({_until(t.due, data.now)})")
+    when = (f"was due {day_label(due_local.date())} {due_local:%H:%M}" if t.due <= data.now
+            else f"due {day_label(due_local.date())} {due_local:%H:%M} ({_until(t.due, data.now)})")
     flag = " · _missing from the last fetch_" if t.missing else ""
-    return f"- **{t.title}**{_course(t)} · {when} · {_work(t)}{flag}"
+    return f"- **{t.title}**{_course(t)} · {when} · {work_left(t)}{flag}"
 
 
 _URL = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+", re.IGNORECASE)
@@ -178,16 +185,20 @@ def _job_summary(found: Internships) -> str:
     return f"{count} {what}."
 
 
+def job_status(found: Internships) -> list[str]:
+    """How many qualified, and anything that kept listings off the list."""
+    lines = [_job_summary(found)]
+    if found.unscored:
+        lines.append(f"Not scored yet, so not listed: {found.unscored}.")
+    return lines + [f"Scoring problem: {_plain(note)}." for note in found.notes]
+
+
 def internship_lines(data: BriefData) -> list[str]:
     """The "Internships" section, or nothing if they weren't searched."""
     found = data.jobs
     if found is None:
         return []
-    lines = ["## Internships", "", _job_summary(found)]
-    if found.unscored:
-        lines.append(f"Not scored yet, so not listed: {found.unscored}.")
-    lines += [f"Scoring problem: {_plain(note)}." for note in found.notes]
-    lines.append("")
+    lines = ["## Internships", "", *job_status(found), ""]
     for label, group in group_by_age(found.picks, data.now.astimezone(data.tz)).items():
         if group:
             lines += [f"### {label[0].upper() + label[1:]}", ""]
@@ -213,7 +224,7 @@ def render_template(data: BriefData) -> str:
         lines.append("")
     study = sum(b.minutes for b in data.plan.blocks if b.kind == "study")
     if study:
-        lines.append(f"Study time: {_dur(study)}, with short breaks between blocks.")
+        lines.append(f"Study time: {duration(study)}, with short breaks between blocks.")
     else:
         lines.append("No study blocks today.")
     if data.plan.unplaced:
@@ -225,26 +236,15 @@ def render_template(data: BriefData) -> str:
     lines += [f"## Due in the next {DUE_SOON_DAYS} days", ""]
     if not data.due:
         lines += ["Nothing due.", ""]
-    groups: dict[str, list[Task]] = {}
-    for t in data.due:
-        local_day = t.due.astimezone(tz).date()
-        if t.due <= data.now:
-            key = "Overdue"
-        elif local_day == data.date:
-            key = f"Today, {_day(local_day)}"
-        elif local_day == data.date + timedelta(days=1):
-            key = f"Tomorrow, {_day(local_day)}"
-        else:
-            key = _day(local_day)
-        groups.setdefault(key, []).append(t)
+    groups = due_groups(data.due, data.date, data.now, tz)
     for key, tasks in groups.items():
         lines += [f"### {key}", ""]
         for t in tasks:
             due_local = t.due.astimezone(tz)
-            when = (f"was due {_day(due_local.date())} {due_local:%H:%M}" if t.due <= data.now
+            when = (f"was due {day_label(due_local.date())} {due_local:%H:%M}" if t.due <= data.now
                     else f"due {due_local:%H:%M} ({_until(t.due, data.now)})")
             flag = " · _missing from the last fetch_" if t.missing else ""
-            lines.append(f"- **{t.title}**{_course(t)} · {when} · {_work(t)}{flag}")
+            lines.append(f"- **{t.title}**{_course(t)} · {when} · {work_left(t)}{flag}")
         lines.append("")
 
     # What changed

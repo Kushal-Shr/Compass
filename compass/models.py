@@ -74,6 +74,18 @@ class Job(BaseModel):
     sources: list[str] = []  # every source of a merged listing; set by dedupe, not stored
 
 
+class Internships(BaseModel):
+    """A day's internship list, as the scout and `select_daily` left it."""
+
+    picks: list[Job] = []    # best first
+    qualified: int = 0       # recent listings scoring high enough, including any past the cap
+    min_score: int
+    wanted: int              # fewer picks than this is worth saying
+    unscored: int = 0        # recent listings Claude hasn't judged yet
+    notes: list[str] = []    # what went wrong while scoring
+    selected_at: datetime | None = None  # when the list was made
+
+
 class JobBoard(BaseModel):
     """A company's job board to check, e.g. Greenhouse's "acme"."""
     provider: str  # "greenhouse", "lever" or "lever_eu"

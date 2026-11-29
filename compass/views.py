@@ -1,4 +1,4 @@
-"""Shared read queries (D4): the brief, the MCP tools and later the dashboard ask these, so
+"""Shared read queries (D4): the brief, the MCP tools and the dashboard ask these, so
 "what's due" can't mean different things in different places. Read-only: nothing here writes.
 """
 
@@ -11,7 +11,7 @@ from pydantic import BaseModel
 
 from .config import Config
 from .engine.warnings import Warning, check
-from .models import DayPlan, Task
+from .models import DayPlan, Internships, Task
 from .store import Store
 
 DUE_SOON_DAYS = 14  # also how far ahead sources are fetched, so nothing later is complete
@@ -96,6 +96,11 @@ def today_plan(store: Store, config: Config, now: datetime,
     used = {b.task_id for b in plan.blocks} | set(plan.unplaced)
     return PlanView(plan=plan, tasks={i: by_id[i] for i in used if i in by_id},
                     course=course, other_study_blocks=other)
+
+
+def today_internships(store: Store, config: Config, now: datetime) -> Internships | None:
+    """The list the last run saved today, or None. Never searches or re-picks."""
+    return store.get_internships(now.astimezone(config.tz).date())
 
 
 def upcoming(store: Store, config: Config, now: datetime, days: int = 7,

@@ -11,10 +11,12 @@ dependencies = [
   "google-api-python-client",
   "google-auth-oauthlib",
   "mcp>=2,<3",
+  "fastapi",
+  "uvicorn",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "pre-commit"]
+dev = ["pytest", "pre-commit", "httpx2"]
 
 [project.scripts]
 compass = "compass.cli:main"

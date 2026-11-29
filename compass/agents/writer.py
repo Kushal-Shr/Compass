@@ -20,7 +20,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from ..outputs.brief import (
-    BriefData, _day, _dur, _until, change_lines, due_line, header_lines, internship_lines,
+    BriefData, day_label, duration, _until, change_lines, due_line, header_lines, internship_lines,
     render_template,
 )
 from .llm import LLM, LLMError
@@ -75,11 +75,11 @@ def prompt_data(data: BriefData) -> dict:
     for t in data.due:
         local = t.due.astimezone(tz)
         if t.remaining_minutes:
-            work_left = _dur(t.remaining_minutes)
+            work_left = duration(t.remaining_minutes)
         else:
             work_left = "none left on the estimate" if t.done_minutes else "not estimated"
         item = {"title": t.title, "course": t.course,
-                "due": f"{_day(local.date())} {local:%H:%M}",
+                "due": f"{day_label(local.date())} {local:%H:%M}",
                 "when": "overdue" if t.due <= data.now else _until(t.due, data.now),
                 "work_left": work_left}
         if t.missing:
@@ -89,7 +89,7 @@ def prompt_data(data: BriefData) -> dict:
         "today": f"{data.date:%A}, {data.date:%B} {data.date.day}",
         "now": f"{data.now.astimezone(tz):%H:%M}",
         "plan": plan,
-        "study_total": _dur(study) if study else "",
+        "study_total": duration(study) if study else "",
         "didnt_fit": [data.titles.get(i, i) for i in data.plan.unplaced],
         "due": due,
         "changes": [line.replace("**", "") for line in change_lines(data)],

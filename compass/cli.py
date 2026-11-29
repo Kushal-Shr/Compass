@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import socket
 import sys
 from collections import Counter
 from collections.abc import Callable
@@ -28,7 +29,7 @@ from .demo import DEMO_TODAY
 from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection
 from .models import Job
 from .orchestrator import (
-    JobSearch, build_sources, fetch_jobs, morning, refresh, scout_listings,
+    JobSearch, build_sources, fetch_jobs, find_internships, morning, refresh, scout_listings,
 )
 from .outputs.brief import FLAG_TEXT
 from .store import Store
@@ -453,6 +454,49 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return 0
 
 
+def _demo_store(config: Config) -> Store:
+    """The morning run on fake data, in memory: a plan and an internship list to show."""
+    run = Run([DemoSource()], Store(":memory:"), config, DEMO_TODAY, [], True)
+    refresh(run.sources, run.store, config, run.now)
+    jobs, _ = _job_search(run, None)
+    if jobs is not None:
+        find_internships(jobs, run.store, config, run.now)
+    return run.store
+
+
+def _cmd_dashboard(args: argparse.Namespace) -> int:
+    """Serves the local dashboard until Ctrl+C. It only reads what's saved."""
+    config = load_config()
+    from .outputs import dashboard  # imported here: only this command needs the web server
+
+    if args.demo:
+        open_store, clock = (lambda: _demo_store(config)), (lambda: DEMO_TODAY)
+    else:
+        # Reads what `compass brief` saved. No sources, so .env is never loaded here.
+        open_store, clock = (lambda: Store(DB_PATH)), (lambda: datetime.now(config.tz))
+    with socket.socket() as probe:  # say so plainly, before printing a URL that won't work
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind((dashboard.HOST, args.port))
+        except OSError:
+            print(f"Port {args.port} is in use. Is the dashboard already running? "
+                  "Pick another with --port.", file=sys.stderr)
+            return 1
+    print(f"Compass dashboard: http://{dashboard.HOST}:{args.port}/  (Ctrl+C stops it)",
+          flush=True)
+    try:
+        dashboard.serve(dashboard.build_app(open_store, config, clock), args.port)
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def _port(text: str) -> int:
+    if not text.isdigit() or not 1 <= int(text) <= 65535:
+        raise argparse.ArgumentTypeError(f"a port is a number from 1 to 65535, not {text!r}")
+    return int(text)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="compass", description="Personal study planner.")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -490,6 +534,9 @@ def build_parser() -> argparse.ArgumentParser:
     lcheck.set_defaults(func=_cmd_llm_check)
     mcp = add("mcp", "run the MCP server for Claude Desktop", _cmd_mcp)
     mcp.add_argument("--dir", help="the Compass folder (needed when started from somewhere else)")
+    dash = add("dashboard", "show today's plan, deadlines and internships in the browser",
+               _cmd_dashboard)
+    dash.add_argument("--port", type=_port, default=8765, help="local port (default 8765)")
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)

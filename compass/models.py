@@ -56,6 +56,21 @@ class DayPlan(BaseModel):
     unplaced: list[str] = []  # task ids that did not fit
 
 
+class Job(BaseModel):
+    id: str  # "job:<source>:<id>", e.g. "job:greenhouse:456"
+    company: str
+    title: str
+    source: str
+    location: str = ""
+    remote: bool = False
+    url: str = ""
+    posted_at: datetime | None = None   # None when the listing gives no date
+    first_seen: datetime | None = None  # set by the store, not sources
+    season: str = ""
+    score: int | None = None            # fit, 0-100, from the scout agent (step 2.8)
+    reason: str = ""
+
+
 class Change(BaseModel):
     entity_id: str
     field: str

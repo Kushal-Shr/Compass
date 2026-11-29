@@ -4,7 +4,7 @@ import sqlite3
 import uuid
 from datetime import date, datetime, timezone
 
-from .models import Block, Change, DayPlan, Event, Task
+from .models import Block, Change, DayPlan, Event, Job, Task
 
 # Version 0. Never edit: later changes go in MIGRATIONS.
 SCHEMA = """
@@ -67,6 +67,16 @@ MIGRATIONS = [
       source TEXT NOT NULL CHECK (source IN ('mcp', 'cli'))
     );
     CREATE INDEX progress_task ON progress (task_id);
+    """,
+    # 6 (step 2.4): internship listings.
+    """
+    CREATE TABLE jobs (
+      id TEXT PRIMARY KEY, source TEXT NOT NULL, company TEXT NOT NULL, title TEXT NOT NULL,
+      location TEXT NOT NULL DEFAULT '', remote INTEGER NOT NULL DEFAULT 0,
+      url TEXT NOT NULL DEFAULT '', season TEXT NOT NULL DEFAULT '', posted_at TEXT,
+      first_seen TEXT NOT NULL, score INTEGER, reason TEXT NOT NULL DEFAULT ''
+    );
+    CREATE INDEX jobs_first_seen ON jobs (first_seen);
     """,
 ]
 
@@ -280,6 +290,42 @@ class Store:
             Block(start=_dt(r["block_start"]), end=_dt(r["block_end"]), kind=r["kind"],
                   title=r["title"] or "", task_id=r["task_id"])
             for r in rows])
+
+    def upsert_job(self, job: Job, now: datetime) -> bool:
+        """Insert or refresh a listing. True when it's new.
+
+        A new listing gets `first_seen = now`. Seeing it again refreshes what the source says but
+        keeps `first_seen`, the score and reason, and the earliest `posted_at` known, so a
+        re-listed or re-parsed date never makes an old listing look fresh.
+        """
+        row = self.db.execute("SELECT posted_at FROM jobs WHERE id=?", (job.id,)).fetchone()
+        posted = _iso(job.posted_at)
+        if row is None:
+            self.db.execute(
+                "INSERT INTO jobs (id, source, company, title, location, remote, url, season,"
+                " posted_at, first_seen, score, reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (job.id, job.source, job.company, job.title, job.location, int(job.remote),
+                 job.url, job.season, posted, _iso(now), job.score, job.reason))
+        else:
+            known = [p for p in (row["posted_at"], posted) if p]
+            earliest = min(known, key=_dt) if known else None
+            self.db.execute(
+                "UPDATE jobs SET source=?, company=?, title=?, location=?, remote=?, url=?,"
+                " season=?, posted_at=? WHERE id=?",
+                (job.source, job.company, job.title, job.location, int(job.remote), job.url,
+                 job.season, earliest, job.id))
+        self.db.commit()
+        return row is None
+
+    def get_jobs(self, since: datetime) -> list[Job]:
+        """Listings first seen at or after `since`, newest first."""
+        rows = self.db.execute(
+            "SELECT * FROM jobs WHERE first_seen >= ? ORDER BY first_seen DESC, id", (_iso(since),))
+        return [Job(id=r["id"], source=r["source"], company=r["company"], title=r["title"],
+                    location=r["location"], remote=bool(r["remote"]), url=r["url"],
+                    season=r["season"], posted_at=_dt(r["posted_at"]),
+                    first_seen=_dt(r["first_seen"]), score=r["score"], reason=r["reason"])
+                for r in rows]
 
     def log_llm_call(self, agent: str, model: str, input_tokens: int, output_tokens: int,
                      cost: float, cache_hit: bool, ts: datetime) -> None:

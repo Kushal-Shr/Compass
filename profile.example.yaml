@@ -1,0 +1,25 @@
+# Copy to profile.yaml (git-ignored) and fill in your own details. Everything here is made up.
+# Claude reads these to judge which job listings fit, so leave out your name, phone and email.
+
+roles:
+  - software engineering
+  - data
+
+locations:
+  - Anywhere in the United States
+  - Remote (US)
+
+season: Summer 2027
+season_until: 2027-04-30   # the last day this season is searched
+
+graduation: "2029-05"      # quoted "YYYY-MM"
+work_authorization: "US citizen"   # in your own words, e.g. visa type and sponsorship needs
+
+skills:
+  - Python
+  - SQL
+
+experience:             # short bullets: jobs, projects, education
+  - "Education: B.S. Computer Science, Example University"
+  - "Teaching assistant for an introductory programming course"
+  - "Project: a web app that tracks reading lists (Python, SQLite)"

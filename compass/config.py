@@ -85,6 +85,7 @@ Repo = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$
 
 class Jobs(_Section):
     github_repos: list[Repo] = []  # "owner/name" of public internship lists
+    max_boards_per_run: int = Field(150, gt=0)  # Greenhouse and Lever boards, oldest first
 
 
 class Config(_Section):

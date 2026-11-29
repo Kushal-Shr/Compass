@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import NamedTuple
@@ -15,11 +16,12 @@ from .agents.llm import LLM, LLMError
 from .config import Config, load_config, load_env
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, google_credentials
+from .connectors.jobs_ats import AtsJobsSource
 from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
-from .connectors.demo import DemoSource, demo_github_source
+from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
 from .demo import DEMO_TODAY
-from .orchestrator import build_sources, morning, refresh
+from .orchestrator import build_sources, fetch_jobs, morning, refresh
 from .store import Store
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
@@ -163,28 +165,67 @@ def _cmd_canvas_check(args: argparse.Namespace) -> int:
 
 
 def _cmd_jobs_check(args: argparse.Namespace) -> int:
-    """Counts per list. Reads public READMEs (no login, `.env` not loaded) and saves nothing."""
+    """Counts per source. Reads public pages and APIs (no login, `.env` not loaded).
+
+    Real mode saves the listings and the company boards to compass.db, which is how the board
+    watch list builds up. Demo mode keeps them in memory.
+    """
     config = load_config()
-    now = DEMO_TODAY if args.demo else datetime.now(config.tz)
     if args.demo:
-        source = demo_github_source()
+        now, store = DEMO_TODAY, Store(":memory:")
+        github, ats = demo_github_source(), demo_ats_source
     elif config.jobs.github_repos:
-        source = GitHubJobsSource(config.jobs.github_repos, config.tz, now)
+        now, store = datetime.now(config.tz), Store(DB_PATH)
+        github = GitHubJobsSource(config.jobs.github_repos, config.tz, now)
     else:
         print("Add repos under jobs.github_repos in config.yaml first.", file=sys.stderr)
         return 1
-    result = source.fetch(now, now)
+    used: list[AtsJobsSource] = []  # kept for its per-board counts
+
+    def boards(due):
+        used.append(ats(due) if args.demo else
+                    AtsJobsSource(due, config.tz, max_boards=config.jobs.max_boards_per_run))
+        return used[0]
+
+    run = fetch_jobs(github, boards, store, config, now)
+    today = now.date()
+
+    def ages(jobs) -> tuple[int, int]:
+        days = [(today - j.posted_at.astimezone(config.tz).date()).days for j in jobs if j.posted_at]
+        return sum(d <= 1 for d in days), sum(d == 2 for d in days)
+
     print(f"{'List':<40} {'Open':>5} {'0-1 days':>9} {'2 days':>7} {'Closed':>7} {'Unread':>7}")
-    for s in source.last_stats:
+    for s in github.last_stats:
         if s.error:
             print(f"{s.repo:<40} failed: {s.error}")
             continue
         print(f"{s.repo:<40} {s.open:>5} {s.recent:>9} {s.two_days:>7} {s.closed:>7} "
               f"{s.unreadable:>7}")
-    fresh = sum((now.date() - j.posted_at.date()).days <= 1 for j in result.jobs if j.posted_at)
-    print(f"\n{len(result.jobs)} different listings, {fresh} posted today or yesterday. "
-          "The same job on two lists may count twice until step 2.7.")
-    return 1 if any(s.error for s in source.last_stats) else 0
+
+    source, found = used[0], run.results[1].jobs
+    print(f"\n{'Company boards':<16} {'Checked':>8} {'Failed':>7} {'Internships':>12} "
+          f"{'0-1 days':>9} {'2 days':>7}")
+    for label, providers, job_source in (("Greenhouse", ("greenhouse",), "greenhouse"),
+                                         ("Lever", ("lever", "lever_eu"), "lever")):
+        checked = [s for s in source.last_stats if s.provider in providers]
+        jobs = [j for j in found if j.source == job_source]
+        recent, two = ages(jobs)
+        print(f"{label:<16} {len(checked):>8} {sum(bool(s.error) for s in checked):>7} "
+              f"{len(jobs):>12} {recent:>9} {two:>7}")
+    print(f"Checked {run.boards_checked} of {run.boards_known} known boards "
+          f"(up to {config.jobs.max_boards_per_run} a run, longest unchecked first).")
+    if failures := Counter(s.error for s in source.last_stats if s.error):
+        print("Board failures: " + ", ".join(f"{n} x {e}" for e, n in failures.most_common()))
+    if source.stopped:
+        print(f"Stopped early: {source.stopped}.")
+
+    listed = run.results[0].jobs + found
+    where = "demo database, not saved" if args.demo else DB_PATH
+    print(f"\n{len(listed)} listings read, {ages(listed)[0]} posted today or yesterday, "
+          f"{run.new} new to Compass ({where}). The same job from two sources counts twice "
+          "until step 2.7.")
+    failed = any(s.error for s in github.last_stats) or any(not r.ok for r in run.results)
+    return 1 if failed or source.stopped else 0
 
 
 def _cmd_auth(args: argparse.Namespace) -> int:
@@ -286,7 +327,8 @@ def build_parser() -> argparse.ArgumentParser:
     add("tasks", "list tasks with IDs, due dates and estimates", _cmd_tasks)
     check = sub.add_parser("canvas-check", help="count Canvas courses and upcoming assignments")
     check.set_defaults(func=_cmd_canvas_check)
-    add("jobs-check", "count internship listings in each source", _cmd_jobs_check)
+    add("jobs-check", "fetch and save internship listings, and count them by source",
+        _cmd_jobs_check)
     auth = sub.add_parser("auth", help="sign in to an account once")
     auth.add_argument("service", choices=["google"])
     auth.add_argument("--no-browser", action="store_true",

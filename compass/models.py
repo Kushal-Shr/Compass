@@ -71,6 +71,14 @@ class Job(BaseModel):
     reason: str = ""
 
 
+class JobBoard(BaseModel):
+    """A company's job board to check, e.g. Greenhouse's "acme"."""
+    provider: str  # "greenhouse", "lever" or "lever_eu"
+    board: str
+    company: str = ""
+    last_checked: datetime | None = None
+
+
 class Change(BaseModel):
     entity_id: str
     field: str

@@ -84,9 +84,28 @@ def demo_events() -> list[Event]:
 DEMO_JOBS_README = """\
 | Company | Role | Location | Application | Age |
 |---|---|---|---|---|
-| Example Robotics | Software Engineer Intern | Austin, TX | <a href="https://example.com/jobs/1">Apply</a> | 0d |
+| Example Robotics | Software Engineer Intern | Austin, TX | <a href="https://job-boards.greenhouse.io/examplerobotics/jobs/1">Apply</a> | 0d |
 | ↳ | Data Engineer Intern | Remote - US | <a href="https://example.com/jobs/2">Apply</a> | 1d |
-| Sample Analytics | Machine Learning Intern | New York, NY | <a href="https://example.com/jobs/3">Apply</a> | 2d |
+| Sample Analytics | Machine Learning Intern | New York, NY | <a href="https://jobs.lever.co/sampleanalytics/demo-3">Apply</a> | 2d |
 | Placeholder Cloud | DevOps Intern | Toronto, Canada | <a href="https://example.com/jobs/4">Apply</a> | 5d |
 | Fictional Labs | Full Stack Intern | Seattle, WA | 🔒 | 1d |
 """
+
+# Made-up company boards behind two of those links, shaped like the Greenhouse and Lever APIs.
+DEMO_GREENHOUSE = {"jobs": [
+    {"id": 1, "title": "Software Engineer Intern", "location": {"name": "Austin, TX"},
+     "first_published": _at(0, "06:00").isoformat(),
+     "absolute_url": "https://job-boards.greenhouse.io/examplerobotics/jobs/1"},
+    {"id": 2, "title": "Controls Engineering Intern", "location": {"name": "Austin, TX"},
+     "first_published": _at(-6, "09:00").isoformat(),
+     "absolute_url": "https://job-boards.greenhouse.io/examplerobotics/jobs/2"},
+    {"id": 3, "title": "Internal Tools Engineer", "location": {"name": "Remote"},
+     "first_published": _at(0, "06:00").isoformat(),
+     "absolute_url": "https://job-boards.greenhouse.io/examplerobotics/jobs/3"},
+]}
+DEMO_LEVER = [
+    {"id": "demo-3", "text": "Machine Learning Intern", "workplaceType": "onsite",
+     "categories": {"allLocations": ["New York, NY"]},
+     "createdAt": int(_at(-2, "10:00").timestamp() * 1000),
+     "hostedUrl": "https://jobs.lever.co/sampleanalytics/demo-3"},
+]

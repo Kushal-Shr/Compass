@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -18,11 +18,12 @@ from .config import Config, Secrets
 from .connectors.base import Source, SourceResult
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalSource
+from .connectors.jobs_ats import AtsJobsSource, board_from_url
 from .engine.estimate import auto_estimates
 from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
 from .engine.warnings import Warning, check
-from .models import Change, DayPlan, Event, Task
+from .models import Change, DayPlan, Event, JobBoard, Task
 from .outputs.brief import BriefData, render_template, save_brief
 from .store import Store
 from .views import due_soon
@@ -80,6 +81,40 @@ def fetch_all(sources: Sequence[Source], start: datetime, end: datetime) -> list
         return []
     with ThreadPoolExecutor(max_workers=len(sources)) as pool:
         return list(pool.map(one, sources))
+
+
+def collect_job_boards(store: Store, now: datetime) -> int:
+    """Add the boards behind stored apply links to the watch list. Returns how many are new."""
+    found: dict[tuple[str, str], JobBoard] = {}
+    for job in store.get_jobs(datetime.min.replace(tzinfo=timezone.utc)):
+        if key := board_from_url(job.url):
+            found.setdefault(key, JobBoard(provider=key[0], board=key[1], company=job.company))
+    return store.add_job_boards(list(found.values()), now)
+
+
+class JobsRun(BaseModel):
+    results: list[SourceResult]  # the lists, then the company boards
+    new: int                     # listings not seen before
+    boards_known: int
+    boards_checked: int
+
+
+def fetch_jobs(github: Source, ats: Callable[[list[JobBoard]], AtsJobsSource], store: Store,
+               config: Config, now: datetime) -> JobsRun:
+    """Save the lists' listings, then check the company boards their links point to.
+
+    `ats` builds the board source from the boards due for a check. A failed source adds nothing.
+    """
+    [listed] = fetch_all([github], now, now)
+    new = store.upsert_jobs(listed.jobs, now) if listed.ok else 0
+    collect_job_boards(store, now)
+    source = ats(store.get_job_boards(limit=config.jobs.max_boards_per_run))
+    [boards] = fetch_all([source], now, now)
+    if boards.ok:
+        new += store.upsert_jobs(boards.jobs, now)
+    store.mark_boards_checked(source.attempted, now)
+    return JobsRun(results=[listed, boards], new=new, boards_known=len(store.get_job_boards()),
+                   boards_checked=len(source.attempted))
 
 
 class Refresh(BaseModel):

@@ -1,0 +1,10 @@
+[
+  {"id": "aaaa-1111", "text": "Machine Learning Intern", "createdAt": 1795910400000,
+   "workplaceType": "remote",
+   "categories": {"location": "New York, NY", "allLocations": ["New York, NY", "Boston, MA"]},
+   "hostedUrl": "https://jobs.lever.co/globex/aaaa-1111"},
+  {"id": "bbbb-2222", "text": "INTERNS - Platform", "categories": {"location": "Denver, CO"},
+   "workplaceType": "onsite", "hostedUrl": "https://jobs.lever.co/globex/bbbb-2222"},
+  {"id": "cccc-3333", "text": "Account Director", "categories": {},
+   "hostedUrl": "https://jobs.lever.co/globex/cccc-3333"}
+]

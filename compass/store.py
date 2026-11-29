@@ -4,7 +4,7 @@ import sqlite3
 import uuid
 from datetime import date, datetime, timezone
 
-from .models import Block, Change, DayPlan, Event, Job, Task
+from .models import Block, Change, DayPlan, Event, Job, JobBoard, Task
 
 # Version 0. Never edit: later changes go in MIGRATIONS.
 SCHEMA = """
@@ -77,6 +77,13 @@ MIGRATIONS = [
       first_seen TEXT NOT NULL, score INTEGER, reason TEXT NOT NULL DEFAULT ''
     );
     CREATE INDEX jobs_first_seen ON jobs (first_seen);
+    """,
+    # 7 (step 2.6): company job boards to check, and when each was last checked.
+    """
+    CREATE TABLE job_boards (
+      provider TEXT NOT NULL, board TEXT NOT NULL, company TEXT NOT NULL DEFAULT '',
+      added_at TEXT NOT NULL, last_checked TEXT, PRIMARY KEY (provider, board)
+    );
     """,
 ]
 
@@ -298,6 +305,15 @@ class Store:
         keeps `first_seen`, the score and reason, and the earliest `posted_at` known, so a
         re-listed or re-parsed date never makes an old listing look fresh.
         """
+        with self.db:
+            return self._upsert_job(job, now)
+
+    def upsert_jobs(self, jobs: list[Job], now: datetime) -> int:
+        """`upsert_job` for many listings in one transaction. Returns how many were new."""
+        with self.db:
+            return sum(self._upsert_job(job, now) for job in jobs)
+
+    def _upsert_job(self, job: Job, now: datetime) -> bool:
         row = self.db.execute("SELECT posted_at FROM jobs WHERE id=?", (job.id,)).fetchone()
         posted = _iso(job.posted_at)
         if row is None:
@@ -314,7 +330,6 @@ class Store:
                 " season=?, posted_at=? WHERE id=?",
                 (job.source, job.company, job.title, job.location, int(job.remote), job.url,
                  job.season, earliest, job.id))
-        self.db.commit()
         return row is None
 
     def get_jobs(self, since: datetime) -> list[Job]:
@@ -326,6 +341,28 @@ class Store:
                     season=r["season"], posted_at=_dt(r["posted_at"]),
                     first_seen=_dt(r["first_seen"]), score=r["score"], reason=r["reason"])
                 for r in rows]
+
+    def add_job_boards(self, boards: list[JobBoard], now: datetime) -> int:
+        """Add boards that aren't known yet. Known ones are left as they are. Returns how many."""
+        with self.db:
+            return sum(self.db.execute(
+                "INSERT OR IGNORE INTO job_boards (provider, board, company, added_at)"
+                " VALUES (?,?,?,?)", (b.provider, b.board, b.company, _iso(now))).rowcount
+                for b in boards)
+
+    def get_job_boards(self, limit: int | None = None) -> list[JobBoard]:
+        """Boards in the order to check them: never checked first, then the longest ago."""
+        rows = self.db.execute(
+            "SELECT * FROM job_boards ORDER BY last_checked IS NOT NULL, last_checked, board,"
+            " provider LIMIT ?", (-1 if limit is None else limit,))
+        return [JobBoard(provider=r["provider"], board=r["board"], company=r["company"],
+                         last_checked=_dt(r["last_checked"])) for r in rows]
+
+    def mark_boards_checked(self, boards: list[JobBoard], now: datetime) -> None:
+        with self.db:
+            self.db.executemany(
+                "UPDATE job_boards SET last_checked=? WHERE provider=? AND board=?",
+                [(_iso(now), b.provider, b.board) for b in boards])
 
     def log_llm_call(self, agent: str, model: str, input_tokens: int, output_tokens: int,
                      cost: float, cache_hit: bool, ts: datetime) -> None:

@@ -61,6 +61,14 @@ def _course(task: Task) -> str:
     return f" ({task.course})" if task.course else ""
 
 
+def _work(task: Task) -> str:
+    if task.remaining_minutes:
+        return f"~{_dur(task.remaining_minutes)} of work left"
+    if task.done_minutes:  # the estimate is used up, but it isn't submitted
+        return f"{_dur(task.done_minutes)} logged, none left on the estimate"
+    return "no time estimated"
+
+
 def _change_line(c: Change, data: BriefData) -> str:
     title = data.titles.get(c.entity_id, c.entity_id)
 
@@ -108,9 +116,8 @@ def due_line(t: Task, data: BriefData) -> str:
     due_local = t.due.astimezone(data.tz)
     when = (f"was due {_day(due_local.date())} {due_local:%H:%M}" if t.due <= data.now
             else f"due {_day(due_local.date())} {due_local:%H:%M} ({_until(t.due, data.now)})")
-    work = f"~{_dur(t.remaining_minutes)} of work left" if t.remaining_minutes else "no time estimated"
     flag = " · _missing from the last fetch_" if t.missing else ""
-    return f"- **{t.title}**{_course(t)} · {when} · {work}{flag}"
+    return f"- **{t.title}**{_course(t)} · {when} · {_work(t)}{flag}"
 
 
 def render_template(data: BriefData) -> str:
@@ -159,9 +166,8 @@ def render_template(data: BriefData) -> str:
             due_local = t.due.astimezone(tz)
             when = (f"was due {_day(due_local.date())} {due_local:%H:%M}" if t.due <= data.now
                     else f"due {due_local:%H:%M} ({_until(t.due, data.now)})")
-            work = f"~{_dur(t.remaining_minutes)} of work left" if t.remaining_minutes else "no time estimated"
             flag = " · _missing from the last fetch_" if t.missing else ""
-            lines.append(f"- **{t.title}**{_course(t)} · {when} · {work}{flag}")
+            lines.append(f"- **{t.title}**{_course(t)} · {when} · {_work(t)}{flag}")
         lines.append("")
 
     # What changed

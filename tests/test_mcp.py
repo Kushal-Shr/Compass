@@ -21,7 +21,8 @@ NOW = datetime(2026, 11, 30, 7, 5, tzinfo=ZoneInfo("America/Chicago"))
 EXPECTED = "Compass is connected. Local time: Mon 2026-11-30 07:05 CST"
 REPO = Path(__file__).resolve().parent.parent
 CONFIG = load_config(REPO / "config.yaml")
-TOOLS = ["ping", "get_today_plan", "get_upcoming", "list_courses"]
+READ_TOOLS = ["ping", "get_today_plan", "get_upcoming", "list_courses"]
+TOOLS = [*READ_TOOLS, "log_progress"]
 
 
 def demo_store() -> Store:
@@ -215,11 +216,11 @@ def test_list_courses_gives_the_stored_names():
     assert data(server_at(), "list_courses") == {"courses": sorted([CS, MATH, HIST, BIO])}
 
 
-def test_tools_never_write():
+def test_read_tools_never_write():
     store = demo_store()
     server = server_at(store=store)
     before = store.db.total_changes
-    for tool in TOOLS:
+    for tool in READ_TOOLS:
         call(server, tool)
     call(server, "get_upcoming", course=CS)
     assert store.db.total_changes == before
@@ -251,7 +252,9 @@ def test_no_result_contains_links_tokens_or_env_values(tmp_path, monkeypatch):
 
     assert not refresh([Meeting()], store, CONFIG, DEMO_TODAY).errors
     server = server_at(store=store)
-    results = [call(server, tool) for tool in TOOLS]
+    results = [call(server, tool) for tool in READ_TOOLS]
+    results.append(call(server, "log_progress", task_id="demo:1", minutes=5, note=link))
+    results.append(call(server, "log_progress", task_id=link, minutes=5))
     results += [call(server, t, course="ENG 1") for t in ("get_today_plan", "get_upcoming")]
     text = " ".join(r.content[0].text for r in results)
     assert "[link]" in text and "Office hours" in text and "Essay" in text

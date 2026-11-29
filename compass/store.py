@@ -58,7 +58,19 @@ MIGRATIONS = [
     ALTER TABLE plans ADD COLUMN title TEXT DEFAULT '';
     CREATE TABLE plan_unplaced (date TEXT NOT NULL, position INTEGER NOT NULL, task_id TEXT NOT NULL);
     """,
+    # 5 (step 2.3, D5): logged study time as append-only user rows. A task's done_minutes is
+    # their sum; the tasks.done_minutes column (nothing ever logged to it) is no longer read.
+    """
+    CREATE TABLE progress (
+      id TEXT PRIMARY KEY, task_id TEXT NOT NULL, minutes INTEGER NOT NULL,
+      note TEXT NOT NULL DEFAULT '', logged_at TEXT NOT NULL,
+      source TEXT NOT NULL CHECK (source IN ('mcp', 'cli'))
+    );
+    CREATE INDEX progress_task ON progress (task_id);
+    """,
 ]
+
+PROGRESS_MINUTES = (1, 600)  # one entry: at least a minute, at most ten hours
 
 # Task fields compared for change detection.
 TRACKED = ("title", "due", "points", "submitted")
@@ -164,6 +176,28 @@ class Store:
             "SELECT task_id, minutes FROM estimate_overrides ORDER BY created_at, id")
         return {r["task_id"]: r["minutes"] for r in rows}
 
+    def add_progress(self, task_id: str, minutes: int, note: str, source: str,
+                     now: datetime) -> str:
+        """Record time spent on a task (user data, D5). Append-only. Returns the new row's ID."""
+        low, high = PROGRESS_MINUTES
+        if not low <= minutes <= high:
+            raise ValueError(f"minutes must be from {low} to {high}: {minutes}")
+        if source not in ("mcp", "cli"):
+            raise ValueError(f"unknown progress source: {source!r}")
+        if self.db.execute("SELECT 1 FROM tasks WHERE id=?", (task_id,)).fetchone() is None:
+            raise KeyError(f"unknown task: {task_id}")
+        row_id = uuid.uuid4().hex
+        self.db.execute(
+            "INSERT INTO progress (id, task_id, minutes, note, logged_at, source)"
+            " VALUES (?,?,?,?,?,?)", (row_id, task_id, minutes, note, _iso(now), source))
+        self.db.commit()
+        return row_id
+
+    def get_done_minutes(self) -> dict[str, int]:
+        """Total logged minutes per task."""
+        rows = self.db.execute("SELECT task_id, SUM(minutes) AS total FROM progress GROUP BY task_id")
+        return {r["task_id"]: r["total"] for r in rows}
+
     def set_auto_estimate(self, task_id: str, minutes: int) -> None:
         """Set the automatic estimate. Manual overrides are separate and untouched."""
         self.db.execute("UPDATE tasks SET est_minutes=? WHERE id=?", (minutes, task_id))
@@ -175,13 +209,14 @@ class Store:
         else:
             rows = self.db.execute("SELECT * FROM tasks WHERE source=?", (source,))
         overrides = self.get_overrides()
+        done = self.get_done_minutes()
         out = []
         for r in rows:
             est = overrides.get(r["id"], r["est_minutes"])
             out.append(Task(
                 id=r["id"], title=r["title"], source=r["source"], course=r["course"],
                 due=_dt(r["due"]), points=r["points"], est_minutes=est,
-                done_minutes=r["done_minutes"], submitted=bool(r["submitted"]), url=r["url"],
+                done_minutes=done.get(r["id"], 0), submitted=bool(r["submitted"]), url=r["url"],
                 missing=bool(r["missing"])))
         return out
 

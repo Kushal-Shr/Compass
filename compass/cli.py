@@ -90,11 +90,12 @@ def _cmd_tasks(args: argparse.Namespace) -> int:
     r = refresh(run.sources, run.store, run.config, run.now, run.notes)
     _report(r)
     tz = run.config.tz
-    print(f"{'ID':<16} {'Due':<17} {'Est':>5}  {'Status':<10} Title")
+    print(f"{'ID':<16} {'Due':<17} {'Est':>5} {'Done':>5} {'Left':>5}  {'Status':<10} Title")
     for t in sorted(r.tasks, key=lambda t: (t.due is None, t.due or run.now, t.id)):
         due = f"{t.due.astimezone(tz):%a %m-%d %H:%M}" if t.due else "-"
         status = "submitted" if t.submitted else "missing" if t.missing else ""
-        print(f"{t.id:<16} {due:<17} {t.est_minutes:>4}m  {status:<10} {t.title}")
+        print(f"{t.id:<16} {due:<17} {t.est_minutes:>4}m {t.done_minutes:>4}m "
+              f"{t.remaining_minutes:>4}m  {status:<10} {t.title}")
     return 0
 
 
@@ -114,6 +115,27 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
         return 1
     where = "demo database, not saved" if run.demo else DB_PATH
     print(f"Set {args.task_id} to {args.minutes} min ({where}).")
+    return 0
+
+
+def _cmd_log(args: argparse.Namespace) -> int:
+    """Logs time spent on a task. Real mode uses tasks already in compass.db (no fetch)."""
+    run = _setup(args)
+    if run.demo:
+        refresh(run.sources, run.store, run.config, run.now)
+    try:
+        run.store.add_progress(args.task_id, args.minutes, " ".join(args.note), "cli", run.now)
+    except KeyError:
+        hint = "" if run.demo else " Run `compass tasks` to see task IDs."
+        print(f"Error: unknown task {args.task_id}.{hint}", file=sys.stderr)
+        return 1
+    except ValueError as exc:
+        print(f"Error: {exc.args[0]}", file=sys.stderr)
+        return 1
+    task = next(t for t in run.store.get_tasks() if t.id == args.task_id)
+    where = "demo database, not saved" if run.demo else DB_PATH
+    print(f"Logged {args.minutes} min on {task.id} ({where}). "
+          f"{task.done_minutes} of {task.est_minutes} min done, {task.remaining_minutes} min left.")
     return 0
 
 
@@ -252,6 +274,10 @@ def build_parser() -> argparse.ArgumentParser:
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)
+    log = add("log", "record time you spent on a task", _cmd_log)
+    log.add_argument("task_id")
+    log.add_argument("minutes", type=int)
+    log.add_argument("note", nargs="*", help="what you got done (optional)")
     return parser
 
 

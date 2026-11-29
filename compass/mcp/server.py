@@ -1,9 +1,12 @@
 """The `compass` MCP server (stdio). An entry point: `compass mcp` passes in the store, settings
-and clock. It formats what `views` returns and holds no logic of its own. Every tool is read-only.
+and clock. It formats what `views` returns and holds no logic of its own.
+
+Only `log_*` tools write, and only by adding rows to append-only user tables (D7). Every other
+tool is read-only.
 
 Stdout carries the protocol, so nothing here may print. Use `logging`, which writes to stderr.
 
-Tools that read the store are `async`, so they run on the thread that opened the SQLite
+Tools that use the store are `async`, so they run on the thread that opened the SQLite
 connection. Plain functions would run on worker threads.
 """
 
@@ -115,5 +118,23 @@ def build_server(store: Store, config: Config, clock: Callable[[], datetime]) ->
     async def list_courses() -> str:
         """Course names exactly as Compass stores them. Use one as the `course` argument."""
         return _json({"courses": [_text(c) for c in views.courses(store)]})
+
+    @server.tool(structured_output=False)
+    async def log_progress(task_id: str, minutes: int, note: str = "") -> str:
+        """Record time the user says they spent on a task (1 to 600 minutes) and return the time
+        remaining. Only log a number the user gave you. Each call adds a new entry that can't be
+        edited or removed, so log a session once. Get task_id from get_today_plan or
+        get_upcoming."""
+        try:
+            store.add_progress(task_id, minutes, note, "mcp", clock())
+        except KeyError:
+            raise ToolError(_text(f"Unknown task ID {task_id!r}. Use a task_id from "
+                                  "get_today_plan or get_upcoming. Nothing was logged.")) from None
+        except ValueError as exc:
+            raise ToolError(f"{exc}. Nothing was logged.") from None
+        t = next(t for t in store.get_tasks() if t.id == task_id)
+        return _json({"task_id": t.id, "title": _text(t.title), "logged_now": minutes,
+                      "logged_minutes": t.done_minutes, "est_minutes": t.est_minutes,
+                      "remaining_minutes": t.remaining_minutes})
 
     return server

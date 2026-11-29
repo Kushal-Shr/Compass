@@ -72,10 +72,14 @@ def prompt_data(data: BriefData) -> dict:
     due = []
     for t in data.due:
         local = t.due.astimezone(tz)
+        if t.remaining_minutes:
+            work_left = _dur(t.remaining_minutes)
+        else:
+            work_left = "none left on the estimate" if t.done_minutes else "not estimated"
         item = {"title": t.title, "course": t.course,
                 "due": f"{_day(local.date())} {local:%H:%M}",
                 "when": "overdue" if t.due <= data.now else _until(t.due, data.now),
-                "work_left": _dur(t.remaining_minutes) if t.remaining_minutes else "not estimated"}
+                "work_left": work_left}
         if t.missing:
             item["missing_from_last_fetch"] = True
         due.append(item)

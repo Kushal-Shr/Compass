@@ -85,6 +85,8 @@ MIGRATIONS = [
       added_at TEXT NOT NULL, last_checked TEXT, PRIMARY KEY (provider, board)
     );
     """,
+    # 8 (step 2.7): eligibility marks from the job lists, comma separated.
+    "ALTER TABLE jobs ADD COLUMN flags TEXT NOT NULL DEFAULT '';",
 ]
 
 PROGRESS_MINUTES = (1, 600)  # one entry: at least a minute, at most ten hours
@@ -319,17 +321,19 @@ class Store:
         if row is None:
             self.db.execute(
                 "INSERT INTO jobs (id, source, company, title, location, remote, url, season,"
-                " posted_at, first_seen, score, reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                " posted_at, first_seen, score, reason, flags)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job.id, job.source, job.company, job.title, job.location, int(job.remote),
-                 job.url, job.season, posted, _iso(now), job.score, job.reason))
+                 job.url, job.season, posted, _iso(now), job.score, job.reason,
+                 ",".join(job.flags)))
         else:
             known = [p for p in (row["posted_at"], posted) if p]
             earliest = min(known, key=_dt) if known else None
             self.db.execute(
                 "UPDATE jobs SET source=?, company=?, title=?, location=?, remote=?, url=?,"
-                " season=?, posted_at=? WHERE id=?",
+                " season=?, posted_at=?, flags=? WHERE id=?",
                 (job.source, job.company, job.title, job.location, int(job.remote), job.url,
-                 job.season, earliest, job.id))
+                 job.season, earliest, ",".join(job.flags), job.id))
         return row is None
 
     def get_jobs(self, since: datetime) -> list[Job]:
@@ -339,7 +343,8 @@ class Store:
         return [Job(id=r["id"], source=r["source"], company=r["company"], title=r["title"],
                     location=r["location"], remote=bool(r["remote"]), url=r["url"],
                     season=r["season"], posted_at=_dt(r["posted_at"]),
-                    first_seen=_dt(r["first_seen"]), score=r["score"], reason=r["reason"])
+                    first_seen=_dt(r["first_seen"]), score=r["score"], reason=r["reason"],
+                    flags=r["flags"].split(",") if r["flags"] else [])
                 for r in rows]
 
     def add_job_boards(self, boards: list[JobBoard], now: datetime) -> int:

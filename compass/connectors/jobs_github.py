@@ -33,6 +33,7 @@ RETRY_DELAY_SECONDS = 2.0
 CLOSED = "🔒"
 SAME_COMPANY = "↳"
 _MARKERS = re.compile("🔥|🎓|🛂|🇺🇸|🔒")  # list legend symbols, not part of a title
+_FLAGS = {"🇺🇸": "citizenship", "🛂": "no_sponsorship", "🎓": "advanced_degree"}
 
 # column -> header names the lists use
 _HEADERS = {
@@ -208,11 +209,13 @@ def parse_readme(readme: str, tz: ZoneInfo, today: date,
             if not (company and title and url):
                 stats.unreadable += 1
                 continue
+            marked = cells["company"].raw + cells["title"].raw
+            flags = sorted(flag for mark, flag in _FLAGS.items() if mark in marked)
             posted = parse_posted(cells["date"].text, today)
             location = _location(cells["location"].text)
             jobs.append(Job(
                 id=job_id(company, title, url), source="github", company=company, title=title,
-                location=location, remote="remote" in location.casefold(), url=url,
+                location=location, remote="remote" in location.casefold(), url=url, flags=flags,
                 posted_at=datetime(posted.year, posted.month, posted.day, tzinfo=tz)
                 if posted else None))
     return jobs, recognised
@@ -274,7 +277,9 @@ class GitHubJobsSource:
                     age = (self._today - job.posted_at.date()).days
                     stats.recent += age <= 1
                     stats.two_days += age == 2
-                found.setdefault(job.id, job)
+                if kept := found.get(job.id):  # on another list too: keep both lists' marks
+                    job = kept.model_copy(update={"flags": sorted({*kept.flags, *job.flags})})
+                found[job.id] = job
         failed = [f"{s.repo}: {s.error}" for s in self.last_stats if s.error]
         error = "; ".join(failed) if failed and len(failed) == len(self._repos) else ""
         return SourceResult(source=self.name, jobs=list(found.values()), error=error)

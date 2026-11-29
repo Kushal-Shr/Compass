@@ -85,7 +85,7 @@ DEMO_JOBS_README = """\
 | Company | Role | Location | Application | Age |
 |---|---|---|---|---|
 | Example Robotics | Software Engineer Intern | Austin, TX | <a href="https://job-boards.greenhouse.io/examplerobotics/jobs/1">Apply</a> | 0d |
-| ↳ | Data Engineer Intern | Remote - US | <a href="https://example.com/jobs/2">Apply</a> | 1d |
+| ↳ | Data Engineer Intern 🛂 | Remote - US | <a href="https://example.com/jobs/2">Apply</a> | 1d |
 | Sample Analytics | Machine Learning Intern | New York, NY | <a href="https://jobs.lever.co/sampleanalytics/demo-3">Apply</a> | 2d |
 | Placeholder Cloud | DevOps Intern | Toronto, Canada | <a href="https://example.com/jobs/4">Apply</a> | 5d |
 | Fictional Labs | Full Stack Intern | Seattle, WA | 🔒 | 1d |

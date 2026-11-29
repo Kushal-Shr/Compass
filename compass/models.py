@@ -69,6 +69,8 @@ class Job(BaseModel):
     season: str = ""
     score: int | None = None            # fit, 0-100, from the scout agent (step 2.8)
     reason: str = ""
+    flags: list[str] = []    # "citizenship", "no_sponsorship", "advanced_degree": shown, never hidden
+    sources: list[str] = []  # every source of a merged listing; set by dedupe, not stored
 
 
 class JobBoard(BaseModel):

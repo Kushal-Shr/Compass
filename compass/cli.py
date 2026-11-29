@@ -6,14 +6,14 @@ import argparse
 import os
 import sys
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
 from pydantic import ValidationError
 
 from .agents.llm import LLM, LLMError
-from .config import Config, load_config, load_env
+from .config import Config, load_config, load_env, load_profile
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, google_credentials
 from .connectors.jobs_ats import AtsJobsSource
@@ -21,11 +21,15 @@ from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
 from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
 from .demo import DEMO_TODAY
+from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection
 from .orchestrator import build_sources, fetch_jobs, morning, refresh
 from .store import Store
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
 DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real ones of the same date
+DEMO_PROFILE = "profile.example.yaml"      # made-up, so --demo never reads the real profile
+FLAG_TEXT = {"citizenship": "US citizenship required", "no_sponsorship": "no visa sponsorship",
+             "advanced_degree": "advanced degree required"}
 
 
 class Run(NamedTuple):
@@ -228,6 +232,53 @@ def _cmd_jobs_check(args: argparse.Namespace) -> int:
     return 1 if failed or source.stopped else 0
 
 
+def _hours(text: str) -> int:
+    """"48h" or "3d", as hours."""
+    value = text.strip().lower()
+    if len(value) < 2 or value[-1] not in "hd" or not value[:-1].isdigit() or int(value[:-1]) < 1:
+        raise argparse.ArgumentTypeError(f"use hours or days, such as 48h or 3d, not {text!r}")
+    return int(value[:-1]) * (24 if value[-1] == "d" else 1)
+
+
+def _cmd_jobs(args: argparse.Namespace) -> int:
+    """The filtered list from saved listings. `compass jobs-check` refreshes them."""
+    config = load_config()
+    if args.demo:
+        now, store = DEMO_TODAY, Store(":memory:")
+        fetch_jobs(demo_github_source(), demo_ats_source, store, config, now)
+    else:
+        now, store = datetime.now(config.tz), Store(DB_PATH)
+    try:
+        profile = load_profile(DEMO_PROFILE if args.demo else "profile.yaml")
+    except FileNotFoundError:
+        print("profile.yaml not found. Copy profile.example.yaml to profile.yaml and fill it in.",
+              file=sys.stderr)
+        return 1
+    saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    if not saved:
+        print("No listings saved yet. Run `compass jobs-check` first.", file=sys.stderr)
+        return 1
+    unique = dedupe(saved)
+    jobs = filter_jobs(unique, profile, now, args.since)
+    window = f"{args.since} h" if args.since % 24 or args.since == 48 else f"{args.since // 24} d"
+    print(f"{len(jobs)} listings: US or US-remote, {profile.season}, posted within {window}. "
+          f"From {len(saved)} saved, {len(unique)} after removing duplicates.")
+    left_out = Counter(rejection(j, profile, now, args.since) for j in unique)
+    unknown = left_out["unknown location"]
+    print(f"Left out of those recent enough: {left_out['location']} outside the US, "
+          f"{unknown} with an unrecognised location, {left_out['season']} for another season.")
+    for label, group in group_by_age(jobs, now).items():
+        print(f"\n## {label[0].upper() + label[1:]} ({len(group)})")
+        for job in group:
+            posted = job.posted_at.astimezone(config.tz)
+            flags = "".join(f"  [{FLAG_TEXT.get(f, f)}]" for f in job.flags)
+            print(f"\n{job.company}: {job.title}{flags}")
+            print(f"  {job.location or 'Remote'} · posted {posted:%a %b} {posted.day} · "
+                  f"{', '.join(job.sources)}")
+            print(f"  {job.url}")
+    return 0
+
+
 def _cmd_auth(args: argparse.Namespace) -> int:
     secrets = load_env()
     try:
@@ -329,6 +380,9 @@ def build_parser() -> argparse.ArgumentParser:
     check.set_defaults(func=_cmd_canvas_check)
     add("jobs-check", "fetch and save internship listings, and count them by source",
         _cmd_jobs_check)
+    jobs = add("jobs", "list recent US internships from the saved listings", _cmd_jobs)
+    jobs.add_argument("--since", type=_hours, default=48, metavar="48h",
+                      help="how far back, in hours or days (default 48h)")
     auth = sub.add_parser("auth", help="sign in to an account once")
     auth.add_argument("service", choices=["google"])
     auth.add_argument("--no-browser", action="store_true",

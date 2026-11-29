@@ -87,6 +87,8 @@ MIGRATIONS = [
     """,
     # 8 (step 2.7): eligibility marks from the job lists, comma separated.
     "ALTER TABLE jobs ADD COLUMN flags TEXT NOT NULL DEFAULT '';",
+    # 9 (step 2.8): the scout's first-pass verdict, so a listing is only sent once.
+    "ALTER TABLE jobs ADD COLUMN screen TEXT NOT NULL DEFAULT '';",
 ]
 
 PROGRESS_MINUTES = (1, 600)  # one entry: at least a minute, at most ten hours
@@ -304,8 +306,8 @@ class Store:
         """Insert or refresh a listing. True when it's new.
 
         A new listing gets `first_seen = now`. Seeing it again refreshes what the source says but
-        keeps `first_seen`, the score and reason, and the earliest `posted_at` known, so a
-        re-listed or re-parsed date never makes an old listing look fresh.
+        keeps `first_seen`, the scout's verdict, score and reason, and the earliest `posted_at`
+        known, so a re-listed or re-parsed date never makes an old listing look fresh.
         """
         with self.db:
             return self._upsert_job(job, now)
@@ -321,11 +323,11 @@ class Store:
         if row is None:
             self.db.execute(
                 "INSERT INTO jobs (id, source, company, title, location, remote, url, season,"
-                " posted_at, first_seen, score, reason, flags)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " posted_at, first_seen, score, reason, flags, screen)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job.id, job.source, job.company, job.title, job.location, int(job.remote),
                  job.url, job.season, posted, _iso(now), job.score, job.reason,
-                 ",".join(job.flags)))
+                 ",".join(job.flags), job.screen))
         else:
             known = [p for p in (row["posted_at"], posted) if p]
             earliest = min(known, key=_dt) if known else None
@@ -344,8 +346,16 @@ class Store:
                     location=r["location"], remote=bool(r["remote"]), url=r["url"],
                     season=r["season"], posted_at=_dt(r["posted_at"]),
                     first_seen=_dt(r["first_seen"]), score=r["score"], reason=r["reason"],
+                    screen=r["screen"],
                     flags=r["flags"].split(",") if r["flags"] else [])
                 for r in rows]
+
+    def save_judgements(self, jobs: list[Job]) -> None:
+        """Store the scout's verdict, score and reason on listings that are already saved."""
+        with self.db:
+            self.db.executemany(
+                "UPDATE jobs SET screen=?, score=?, reason=? WHERE id=?",
+                [(j.screen, j.score, j.reason, j.id) for j in jobs])
 
     def add_job_boards(self, boards: list[JobBoard], now: datetime) -> int:
         """Add boards that aren't known yet. Known ones are left as they are. Returns how many."""
@@ -381,6 +391,14 @@ class Store:
             "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) FROM llm_calls"
             " WHERE agent=? AND ts >= ?", (agent, _iso(since))).fetchone()
         return int(row[0])
+
+    def llm_cost_since(self, since: datetime, agents: tuple[str, ...]) -> float:
+        """What those agents have cost since `since`, in USD."""
+        marks = ",".join("?" * len(agents))
+        row = self.db.execute(
+            f"SELECT COALESCE(SUM(cost), 0) FROM llm_calls WHERE agent IN ({marks}) AND ts >= ?",
+            (*agents, _iso(since))).fetchone()
+        return float(row[0])
 
     def log_run(self, workflow: str, started: datetime, finished: datetime, status: str,
                 errors: str = "") -> None:

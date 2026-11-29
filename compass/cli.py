@@ -12,8 +12,10 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 
+from .agents.demo_llm import DemoLLM
 from .agents.llm import LLM, LLMError
-from .config import Config, load_config, load_env, load_profile
+from .agents.scout import select_daily
+from .config import Config, Profile, load_config, load_env, load_profile
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, google_credentials
 from .connectors.jobs_ats import AtsJobsSource
@@ -22,7 +24,8 @@ from .connectors.base import Source
 from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
 from .demo import DEMO_TODAY
 from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection
-from .orchestrator import build_sources, fetch_jobs, morning, refresh
+from .models import Job
+from .orchestrator import build_sources, fetch_jobs, morning, refresh, scout_listings
 from .store import Store
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
@@ -240,8 +243,69 @@ def _hours(text: str) -> int:
     return int(value[:-1]) * (24 if value[-1] == "d" else 1)
 
 
+def _print_job(job: Job, config: Config, head: str = "", reason: str = "") -> None:
+    posted = job.posted_at.astimezone(config.tz)
+    flags = "".join(f"  [{FLAG_TEXT.get(f, f)}]" for f in job.flags)
+    print(f"\n{head}{job.company}: {job.title}{flags}")
+    if reason:
+        print(f"  {reason}")
+    print(f"  {job.location or 'Remote'} · posted {posted:%a %b} {posted.day} · "
+          f"{', '.join(job.sources)}")
+    print(f"  {job.url}")
+
+
+def _show_scored(jobs: list[Job], store: Store, profile: Profile, config: Config,
+                 now: datetime, args: argparse.Namespace) -> int:
+    """Has the scout judge what it hasn't yet (this calls Claude), then prints the best."""
+    llm = DemoLLM() if args.demo else LLM(config, store, lambda: datetime.now(config.tz))
+    def progress(line: str) -> None:
+        if not args.demo:  # the demo answers at once
+            print(line, file=sys.stderr, flush=True)
+
+    found = scout_listings(jobs, store, profile, llm, progress)
+    for note in found.notes:
+        print(f"Scout: {note}", file=sys.stderr)
+    if args.demo:
+        print("Demo scores are made up. Claude isn't called.")
+    else:
+        spent = store.llm_cost_since(now, ("scout_filter", "scout"))
+        print(f"Claude screened {found.screened} and scored {found.scored} listings in this run "
+              f"(${spent:.3f}).")
+
+    low = config.jobs.min_score
+    picks = select_daily(found.jobs, low)
+    qualified = sum(j.score is not None and j.score >= low for j in found.jobs)
+    print(f"\n## Best matches: {len(picks)} of {qualified} scoring {low} or higher")
+    for job in picks:
+        _print_job(job, config, head=f"{job.score}  ", reason=job.reason)
+
+    below = sorted((j for j in found.jobs if j.score is not None and j.score < low),
+                   key=lambda j: (-j.score, j.company.lower(), j.title))
+    dropped = sorted((j for j in found.jobs if j.score is None and j.screen == "drop"),
+                     key=lambda j: (j.company.lower(), j.title))
+    unjudged = sum(j.score is None and j.screen != "drop" for j in found.jobs)
+    if args.all:
+        rest = select_daily(found.jobs, low, target=(0, len(found.jobs)))[len(picks):]
+        for title, group in ((f"Also {low} or higher", rest), (f"Below {low}", below),
+                             ("Dropped by the first pass", dropped)):
+            if group:
+                print(f"\n## {title} ({len(group)})")
+                for job in group:
+                    score = "-" if job.score is None else job.score
+                    print(f"{score:>3}  {job.company}: {job.title}\n     {job.reason}")
+    if not args.all:
+        print(f"\nNot shown above: {len(below)} below {low}, {len(dropped)} dropped by the first "
+              "pass" + (" (--all lists them)." if below or dropped else "."))
+    if unjudged:
+        print(f"Not judged yet: {unjudged}. Run the command again to retry them.")
+    return 1 if found.notes else 0
+
+
 def _cmd_jobs(args: argparse.Namespace) -> int:
     """The filtered list from saved listings. `compass jobs-check` refreshes them."""
+    if args.all and not args.scored:
+        print("--all goes with --scored.", file=sys.stderr)
+        return 1
     config = load_config()
     if args.demo:
         now, store = DEMO_TODAY, Store(":memory:")
@@ -267,15 +331,12 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
     unknown = left_out["unknown location"]
     print(f"Left out of those recent enough: {left_out['location']} outside the US, "
           f"{unknown} with an unrecognised location, {left_out['season']} for another season.")
+    if args.scored:
+        return _show_scored(jobs, store, profile, config, now, args)
     for label, group in group_by_age(jobs, now).items():
         print(f"\n## {label[0].upper() + label[1:]} ({len(group)})")
         for job in group:
-            posted = job.posted_at.astimezone(config.tz)
-            flags = "".join(f"  [{FLAG_TEXT.get(f, f)}]" for f in job.flags)
-            print(f"\n{job.company}: {job.title}{flags}")
-            print(f"  {job.location or 'Remote'} · posted {posted:%a %b} {posted.day} · "
-                  f"{', '.join(job.sources)}")
-            print(f"  {job.url}")
+            _print_job(job, config)
     return 0
 
 
@@ -383,6 +444,10 @@ def build_parser() -> argparse.ArgumentParser:
     jobs = add("jobs", "list recent US internships from the saved listings", _cmd_jobs)
     jobs.add_argument("--since", type=_hours, default=48, metavar="48h",
                       help="how far back, in hours or days (default 48h)")
+    jobs.add_argument("--scored", action="store_true",
+                      help="have Claude score new listings against your profile, and show the best")
+    jobs.add_argument("--all", action="store_true",
+                      help="with --scored: also list low scores and dropped listings")
     auth = sub.add_parser("auth", help="sign in to an account once")
     auth.add_argument("service", choices=["google"])
     auth.add_argument("--no-browser", action="store_true",

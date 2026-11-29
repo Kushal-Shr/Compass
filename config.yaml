@@ -22,13 +22,15 @@ calendars:
 # One model per agent (see docs/architecture.md, section 6).
 models:
   writer: claude-sonnet-5-5
-  scout: claude-sonnet-5-5
+  scout_filter: claude-haiku-5-5  # first pass over job listings: keep or drop
+  scout: claude-sonnet-5-5        # second pass: fit score and reason
   inbox: claude-haiku-5-5
 
 # Daily token budget per agent (input + output). A call is refused if today's use plus the
 # call's estimated input plus its max_tokens would go over.
 budgets:
   writer: 100000
+  scout_filter: 100000
   scout: 300000
   inbox: 100000
 
@@ -41,3 +43,5 @@ jobs:
     - speedyapply/2027-AI-College-Jobs
   # Company boards (Greenhouse, Lever) found in those lists' links. Checked in turns.
   max_boards_per_run: 150
+  # The day's list takes the best listings scoring at least this (0-100), up to 20.
+  min_score: 60

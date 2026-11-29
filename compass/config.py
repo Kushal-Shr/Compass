@@ -86,6 +86,7 @@ Repo = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$
 class Jobs(_Section):
     github_repos: list[Repo] = []  # "owner/name" of public internship lists
     max_boards_per_run: int = Field(150, gt=0)  # Greenhouse and Lever boards, oldest first
+    min_score: int = Field(60, ge=0, le=100)  # listings scoring lower aren't picked for the day
 
 
 class Config(_Section):
@@ -130,7 +131,8 @@ Text = Annotated[str, Field(min_length=1)]
 
 
 class Profile(_Section):
-    """The user as a job candidate (`profile.yaml`, git-ignored). Sent to the scout agent."""
+    """The user as a job candidate (`profile.yaml`, git-ignored). The scout agent sends Claude
+    everything but `graduation` and `work_authorization`."""
 
     roles: list[Text] = Field(min_length=1)
     locations: list[Text] = Field(min_length=1)

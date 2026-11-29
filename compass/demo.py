@@ -103,6 +103,16 @@ DEMO_GREENHOUSE = {"jobs": [
      "first_published": _at(0, "06:00").isoformat(),
      "absolute_url": "https://job-boards.greenhouse.io/examplerobotics/jobs/3"},
 ]}
+# What the scout's demo stand-in answers, by title: (score, reason). No score means the first pass
+# drops the listing.
+DEMO_FIT: dict[str, tuple[int | None, str]] = {
+    "Software Engineer Intern": (90, "A software engineering role, matching your first target."),
+    "Data Engineer Intern": (84, "A data role that uses your Python and SQL."),
+    "Machine Learning Intern": (66, "Related to your data work, but a step beyond your listed skills."),
+    "Controls Engineering Intern": (None, "Control systems work, outside your target roles."),
+}
+DEMO_FIT_DEFAULT: tuple[int | None, str] = (50, "Too little in the title to judge.")
+
 DEMO_LEVER = [
     {"id": "demo-3", "text": "Machine Learning Intern", "workplaceType": "onsite",
      "categories": {"allLocations": ["New York, NY"]},

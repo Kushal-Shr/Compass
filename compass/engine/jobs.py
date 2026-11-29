@@ -270,7 +270,9 @@ def _merge(group: list[Job]) -> Job:
                                          j.posted_at.timestamp() if j.posted_at else 0, j.id))
     base = group[0]
     location = next((j.location for j in group if location_of(j) == "us"), base.location)
-    scored = next((j for j in group if j.score is not None), base)
+    # What the scout already said about any copy holds for the merged listing, so it isn't re-sent.
+    judged = next((j for j in group if j.score is not None),
+                  next((j for j in group if j.screen), base))
     return base.model_copy(update={
         "location": location,
         "remote": any(j.remote for j in group),
@@ -278,7 +280,7 @@ def _merge(group: list[Job]) -> Job:
         "first_seen": min((j.first_seen for j in group if j.first_seen), default=None),
         "flags": sorted({f for j in group for f in j.flags}),
         "sources": sorted({s for j in group for s in (j.sources or [j.source])}),
-        "score": scored.score, "reason": scored.reason,
+        "score": judged.score, "screen": judged.screen, "reason": judged.reason,
     })
 
 

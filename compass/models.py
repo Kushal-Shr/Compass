@@ -67,8 +67,9 @@ class Job(BaseModel):
     posted_at: datetime | None = None   # None when the listing gives no date
     first_seen: datetime | None = None  # set by the store, not sources
     season: str = ""
-    score: int | None = None            # fit, 0-100, from the scout agent (step 2.8)
-    reason: str = ""
+    score: int | None = None            # fit, 0-100, from the scout agent
+    screen: Literal["", "keep", "drop"] = ""  # the scout's first pass; "" means not judged
+    reason: str = ""                    # why it was dropped, or why it got its score
     flags: list[str] = []    # "citizenship", "no_sponsorship", "advanced_degree": shown, never hidden
     sources: list[str] = []  # every source of a merged listing; set by dedupe, not stored
 

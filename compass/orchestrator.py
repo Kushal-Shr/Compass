@@ -13,8 +13,9 @@ from pathlib import Path
 from pydantic import BaseModel
 
 from .agents.llm import LLM
+from .agents.scout import Scouted, scout
 from .agents.writer import write_brief
-from .config import Config, Secrets
+from .config import Config, Profile, Secrets
 from .connectors.base import Source, SourceResult
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalSource
@@ -23,7 +24,7 @@ from .engine.estimate import auto_estimates
 from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
 from .engine.warnings import Warning, check
-from .models import Change, DayPlan, Event, JobBoard, Task
+from .models import Change, DayPlan, Event, Job, JobBoard, Task
 from .outputs.brief import BriefData, render_template, save_brief
 from .store import Store
 from .views import due_soon
@@ -115,6 +116,12 @@ def fetch_jobs(github: Source, ats: Callable[[list[JobBoard]], AtsJobsSource], s
     store.mark_boards_checked(source.attempted, now)
     return JobsRun(results=[listed, boards], new=new, boards_known=len(store.get_job_boards()),
                    boards_checked=len(source.attempted))
+
+
+def scout_listings(jobs: Sequence[Job], store: Store, profile: Profile, llm: LLM,
+                   progress: Callable[[str], None] = lambda _: None) -> Scouted:
+    """Have the scout judge the listings it hasn't yet, saving its answers as they arrive."""
+    return scout(jobs, profile, llm, save=store.save_judgements, progress=progress)
 
 
 class Refresh(BaseModel):

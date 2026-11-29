@@ -1,19 +1,36 @@
 """The morning brief: the data it shows, a plain Markdown template, and saving it.
 
-Everything is shown in local time (`BriefData.timezone`).
+Everything is shown in local time (`BriefData.timezone`). The internship section is built here
+for both the template and the writer, so every picked listing, its flags and its link are exact.
 """
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
+from ..engine.jobs import DEFAULT_HOURS, group_by_age
 from ..engine.warnings import Warning
-from ..models import Change, DayPlan, Task
+from ..models import Change, DayPlan, Job, Task
 from ..views import DUE_SOON_DAYS
+
+FLAG_TEXT = {"citizenship": "US citizenship required", "no_sponsorship": "no visa sponsorship",
+             "advanced_degree": "advanced degree required"}
+
+
+class Internships(BaseModel):
+    """The day's internship list, as the scout and `select_daily` left it."""
+
+    picks: list[Job] = []    # best first
+    qualified: int = 0       # recent listings scoring high enough, including any past the cap
+    min_score: int
+    wanted: int              # fewer picks than this is worth saying
+    unscored: int = 0        # recent listings Claude hasn't judged yet
+    notes: list[str] = []    # what went wrong while scoring
 
 
 class BriefData(BaseModel):
@@ -27,6 +44,7 @@ class BriefData(BaseModel):
     errors: list[str]         # one line per source that failed
     notes: list[str] = []     # one line per source that wasn't configured
     titles: dict[str, str] = {}  # task ID -> title, to describe changes and unplaced tasks
+    jobs: Internships | None = None  # None when internships weren't searched
 
     @property
     def tz(self) -> ZoneInfo:
@@ -120,6 +138,65 @@ def due_line(t: Task, data: BriefData) -> str:
     return f"- **{t.title}**{_course(t)} · {when} · {_work(t)}{flag}"
 
 
+_URL = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+", re.IGNORECASE)
+_MARKUP = str.maketrans({"[": "(", "]": ")", "<": "(", ">": ")", "`": "'", "*": ""})
+
+
+def _plain(text: str) -> str:
+    """One line of text from a public web page, unable to add links or markup to the brief."""
+    return " ".join(_URL.sub("(link)", text).translate(_MARKUP).split())
+
+
+def _href(url: str) -> str:
+    """A listing's link (connectors keep only http and https), safe inside a Markdown link."""
+    for char, code in ((" ", "%20"), ("(", "%28"), (")", "%29"), ("<", "%3C"), (">", "%3E")):
+        url = url.replace(char, code)
+    return url
+
+
+def _job_lines(job: Job) -> list[str]:
+    flags = "".join(f" · _{FLAG_TEXT.get(f, f)}_" for f in job.flags)
+    lines = [f"- **{job.score}** · **{_plain(job.company)}**: {_plain(job.title)} · "
+             f"{_plain(job.location) or 'Remote'}{flags}"]
+    if job.reason:
+        lines.append(f"  - {_plain(job.reason)}")
+    if job.url:
+        lines.append(f"  - [Apply]({_href(job.url)})")
+    return lines
+
+
+def _job_summary(found: Internships) -> str:
+    shown = len(found.picks)
+    what = f"from the last {DEFAULT_HOURS} hours scored {found.min_score} or higher"
+    count = f"{shown} listing{'' if shown == 1 else 's'}"
+    if not shown:
+        return f"No listings {what} (fewer than {found.wanted})."
+    if shown < found.wanted:
+        return f"Only {count} {what}, fewer than {found.wanted}."
+    if found.qualified > shown:
+        return f"The best {shown} of {found.qualified} listings {what}."
+    return f"{count} {what}."
+
+
+def internship_lines(data: BriefData) -> list[str]:
+    """The "Internships" section, or nothing if they weren't searched."""
+    found = data.jobs
+    if found is None:
+        return []
+    lines = ["## Internships", "", _job_summary(found)]
+    if found.unscored:
+        lines.append(f"Not scored yet, so not listed: {found.unscored}.")
+    lines += [f"Scoring problem: {_plain(note)}." for note in found.notes]
+    lines.append("")
+    for label, group in group_by_age(found.picks, data.now.astimezone(data.tz)).items():
+        if group:
+            lines += [f"### {label[0].upper() + label[1:]}", ""]
+            for job in group:
+                lines += _job_lines(job)
+            lines.append("")
+    return lines
+
+
 def render_template(data: BriefData) -> str:
     tz = data.tz
     lines = header_lines(data)
@@ -186,6 +263,7 @@ def render_template(data: BriefData) -> str:
         lines.append("None.")
     lines.append("")
 
+    lines += internship_lines(data)
     return "\n".join(lines)
 
 

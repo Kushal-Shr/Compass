@@ -44,4 +44,4 @@ jobs:
   # Company boards (Greenhouse, Lever) found in those lists' links. Checked in turns.
   max_boards_per_run: 150
   # The day's list takes the best listings scoring at least this (0-100), up to 20.
-  min_score: 60
+  min_score: 30

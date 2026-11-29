@@ -6,10 +6,12 @@ import argparse
 import os
 import sys
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
+import yaml
 from pydantic import ValidationError
 
 from .agents.demo_llm import DemoLLM
@@ -25,14 +27,15 @@ from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
 from .demo import DEMO_TODAY
 from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection
 from .models import Job
-from .orchestrator import build_sources, fetch_jobs, morning, refresh, scout_listings
+from .orchestrator import (
+    JobSearch, build_sources, fetch_jobs, morning, refresh, scout_listings,
+)
+from .outputs.brief import FLAG_TEXT
 from .store import Store
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
 DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real ones of the same date
 DEMO_PROFILE = "profile.example.yaml"      # made-up, so --demo never reads the real profile
-FLAG_TEXT = {"citizenship": "US citizenship required", "no_sponsorship": "no visa sponsorship",
-             "advanced_degree": "advanced degree required"}
 
 
 class Run(NamedTuple):
@@ -61,18 +64,48 @@ def _report(r) -> None:
         print(f"Source failed: {error}", file=sys.stderr)
 
 
+def _job_sources(config: Config, now: datetime,
+                 demo: bool) -> tuple[Source, Callable[..., AtsJobsSource]]:
+    """The internship lists, and a builder for the source that checks company boards."""
+    if demo:
+        return demo_github_source(), demo_ats_source
+    return (GitHubJobsSource(config.jobs.github_repos, config.tz, now),
+            lambda due: AtsJobsSource(due, config.tz, max_boards=config.jobs.max_boards_per_run))
+
+
+def _job_search(run: Run, llm: LLM | None) -> tuple[JobSearch | None, list[str]]:
+    """The morning run's internship search, or a note saying what to set up."""
+    path = DEMO_PROFILE if run.demo else "profile.yaml"
+    if not run.demo and not run.config.jobs.github_repos:
+        return None, ["internships not configured (add repos under jobs.github_repos in "
+                      "config.yaml)"]
+    try:
+        profile = load_profile(path)
+    except FileNotFoundError:
+        return None, [f"internships not configured (copy profile.example.yaml to {path} and "
+                      "fill it in)"]
+    except (ValidationError, yaml.YAMLError):  # the error text would quote the profile
+        return None, [f"internships not configured ({path} is invalid: compare it with "
+                      "profile.example.yaml)"]
+    github, ats = _job_sources(run.config, run.now, run.demo)
+    # The demo's scores are made up, so it needs no account even for this step.
+    return JobSearch(github, ats, profile, DemoLLM() if run.demo else llm), []
+
+
 def _cmd_brief(args: argparse.Namespace) -> int:
     run = _setup(args)
     clock = lambda: datetime.now(run.config.tz)  # noqa: E731
     # The writer's spend is always logged to compass.db, even in demo mode, so the daily budget
     # holds across demo runs (the demo's own data lives in memory).
     llm = None if args.no_llm else LLM(run.config, Store(DB_PATH), clock)
+    jobs, job_notes = _job_search(run, llm)
     if run.demo:
         path = morning(run.sources, run.store, run.config, run.now, brief_dir=DEMO_BRIEF_DIR,
-                       llm=llm)
+                       llm=llm, jobs=jobs, notes=job_notes)
     else:
-        path = morning(run.sources, run.store, run.config, run.now, notes=run.notes,
-                       clock=clock, llm=llm)
+        path = morning(run.sources, run.store, run.config, run.now, notes=run.notes + job_notes,
+                       clock=clock, llm=llm, jobs=jobs,
+                       progress=lambda line: print(line, file=sys.stderr, flush=True))
     print(path.read_text(encoding="utf-8"))
     print(f"Saved to {path.resolve()}", file=sys.stderr)
     return 0
@@ -180,18 +213,16 @@ def _cmd_jobs_check(args: argparse.Namespace) -> int:
     config = load_config()
     if args.demo:
         now, store = DEMO_TODAY, Store(":memory:")
-        github, ats = demo_github_source(), demo_ats_source
     elif config.jobs.github_repos:
         now, store = datetime.now(config.tz), Store(DB_PATH)
-        github = GitHubJobsSource(config.jobs.github_repos, config.tz, now)
     else:
         print("Add repos under jobs.github_repos in config.yaml first.", file=sys.stderr)
         return 1
+    github, ats = _job_sources(config, now, args.demo)
     used: list[AtsJobsSource] = []  # kept for its per-board counts
 
     def boards(due):
-        used.append(ats(due) if args.demo else
-                    AtsJobsSource(due, config.tz, max_boards=config.jobs.max_boards_per_run))
+        used.append(ats(due))
         return used[0]
 
     run = fetch_jobs(github, boards, store, config, now)
@@ -273,9 +304,9 @@ def _show_scored(jobs: list[Job], store: Store, profile: Profile, config: Config
               f"(${spent:.3f}).")
 
     low = config.jobs.min_score
+    qualified = select_daily(found.jobs, low, target=(0, len(found.jobs)))  # without the cap
     picks = select_daily(found.jobs, low)
-    qualified = sum(j.score is not None and j.score >= low for j in found.jobs)
-    print(f"\n## Best matches: {len(picks)} of {qualified} scoring {low} or higher")
+    print(f"\n## Best matches: {len(picks)} of {len(qualified)} scoring {low} or higher")
     for job in picks:
         _print_job(job, config, head=f"{job.score}  ", reason=job.reason)
 
@@ -285,7 +316,7 @@ def _show_scored(jobs: list[Job], store: Store, profile: Profile, config: Config
                      key=lambda j: (j.company.lower(), j.title))
     unjudged = sum(j.score is None and j.screen != "drop" for j in found.jobs)
     if args.all:
-        rest = select_daily(found.jobs, low, target=(0, len(found.jobs)))[len(picks):]
+        rest = qualified[len(picks):]
         for title, group in ((f"Also {low} or higher", rest), (f"Below {low}", below),
                              ("Dropped by the first pass", dropped)):
             if group:
@@ -434,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     brief = add("brief", "build today's plan and write the morning brief", _cmd_brief)
     brief.add_argument("--no-llm", action="store_true",
-                       help="use the plain template instead of Claude")
+                       help="don't call Claude: plain template, and new listings aren't scored")
     add("plan", "print today's plan as a table", _cmd_plan)
     add("tasks", "list tasks with IDs, due dates and estimates", _cmd_tasks)
     check = sub.add_parser("canvas-check", help="count Canvas courses and upcoming assignments")

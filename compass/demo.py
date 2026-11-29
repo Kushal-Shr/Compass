@@ -89,6 +89,18 @@ DEMO_JOBS_README = """\
 | Sample Analytics | Machine Learning Intern | New York, NY | <a href="https://jobs.lever.co/sampleanalytics/demo-3">Apply</a> | 2d |
 | Placeholder Cloud | DevOps Intern | Toronto, Canada | <a href="https://example.com/jobs/4">Apply</a> | 5d |
 | Fictional Labs | Full Stack Intern | Seattle, WA | 🔒 | 1d |
+| Sample Analytics | Data Analyst Intern | Chicago, IL | <a href="https://example.com/jobs/5">Apply</a> | 0d |
+| Demo Health | Backend Software Engineer Intern | Remote - US | <a href="https://example.com/jobs/6">Apply</a> | 0d |
+| ↳ | Nursing Informatics Intern | Boston, MA | <a href="https://example.com/jobs/7">Apply</a> | 0d |
+| Mock Payments | Full Stack Software Intern 🇺🇸 | St. Louis, MO | <a href="https://example.com/jobs/8">Apply</a> | 0d |
+| Placeholder Cloud | Cloud Infrastructure Intern | Denver, CO | <a href="https://example.com/jobs/9">Apply</a> | 0d |
+| Pretend Games | AI Engineer Intern 🎓 | San Francisco, CA | <a href="https://example.com/jobs/10">Apply</a> | 0d |
+| Invented Foods | Marketing Intern | Chicago, IL | <a href="https://example.com/jobs/11">Apply</a> | 0d |
+| Fictional Labs | Platform Engineer Intern | Seattle, WA | <a href="https://example.com/jobs/12">Apply</a> | 1d |
+| Madeup Mobility | Mobile App Developer Intern | Atlanta, GA | <a href="https://example.com/jobs/13">Apply</a> | 1d |
+| Specimen Bank | Business Intelligence Intern | New York, NY | <a href="https://example.com/jobs/14">Apply</a> | 1d |
+| Dummy Devices | Firmware Intern | Austin, TX | <a href="https://example.com/jobs/15">Apply</a> | 1d |
+| Notional Security | Site Reliability Engineer Intern | Remote | <a href="https://example.com/jobs/16">Apply</a> | 1d |
 """
 
 # Made-up company boards behind two of those links, shaped like the Greenhouse and Lever APIs.
@@ -110,6 +122,18 @@ DEMO_FIT: dict[str, tuple[int | None, str]] = {
     "Data Engineer Intern": (84, "A data role that uses your Python and SQL."),
     "Machine Learning Intern": (66, "Related to your data work, but a step beyond your listed skills."),
     "Controls Engineering Intern": (None, "Control systems work, outside your target roles."),
+    "Backend Software Engineer Intern": (88, "Backend work, squarely software engineering."),
+    "Full Stack Software Intern": (86, "A software engineering role across the stack."),
+    "AI Engineer Intern": (78, "Software engineering with an AI focus."),
+    "Data Analyst Intern": (76, "A data role where your SQL applies."),
+    "Platform Engineer Intern": (74, "Software engineering on internal platforms."),
+    "Cloud Infrastructure Intern": (72, "Infrastructure engineering, close to your software target."),
+    "Site Reliability Engineer Intern": (70, "Software engineering focused on keeping systems running."),
+    "Mobile App Developer Intern": (68, "Software work, though your skills don't list mobile."),
+    "Business Intelligence Intern": (64, "Partly a data role, with a business focus."),
+    "Firmware Intern": (38, "Mostly hardware work, with some programming."),
+    "Nursing Informatics Intern": (None, "Nursing work, outside your target roles."),
+    "Marketing Intern": (None, "Marketing work, outside your target roles."),
 }
 DEMO_FIT_DEFAULT: tuple[int | None, str] = (50, "Too little in the title to judge.")
 

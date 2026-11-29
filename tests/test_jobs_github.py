@@ -215,6 +215,6 @@ def test_jobs_check_demo_needs_no_network(monkeypatch, capsys):
     assert cli.main(["jobs-check", "--demo"]) == 0
     out = capsys.readouterr().out
     line = next(l for l in out.splitlines() if l.startswith("demo/internships"))
-    assert line.split()[1:] == ["4", "2", "1", "1", "0"]
-    assert "7 listings read, 3 posted today or yesterday, 7 new" in out
+    assert line.split()[1:] == ["16", "14", "1", "1", "0"]
+    assert "19 listings read, 15 posted today or yesterday, 19 new" in out
     assert DEMO_TODAY.date() == date(2026, 11, 30)

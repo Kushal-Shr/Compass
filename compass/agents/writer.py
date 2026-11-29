@@ -7,7 +7,8 @@ prepare (code)  ->  llm.call("writer")  ->  verify (code)  ->  fallback (code)
 - Verify: every clock time in the reply must appear in the data, or the whole reply is rejected.
   Every task due in the window must appear by title; any that don't are added under "Also due".
 - Fall back to `render_template` with a one-line note on any LLM error (including the budget).
-- Code adds the title line and the source-status lines itself, so they're always there.
+- Code adds the title line, the source-status lines and the internship section itself, so
+  they're always there. The listings never go to the writer: the scout has already judged them.
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ from typing import Literal
 from pydantic import BaseModel
 
 from ..outputs.brief import (
-    BriefData, _day, _dur, _until, change_lines, due_line, header_lines, render_template,
+    BriefData, _day, _dur, _until, change_lines, due_line, header_lines, internship_lines,
+    render_template,
 )
 from .llm import LLM, LLMError
 
@@ -126,6 +128,8 @@ def write_brief(data: BriefData, llm: LLM) -> Written:
     if missing:
         text += "\n## Also due\n\n" + "\n".join(due_line(t, data) for t in missing) + "\n"
         note = f"{len(missing)} due item(s) were missing from Claude's brief and were appended"
+    if jobs := internship_lines(data):
+        text += "\n" + "\n".join(jobs)
     return Written(text=text, by="claude", note=note)
 
 

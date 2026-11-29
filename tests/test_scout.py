@@ -298,7 +298,7 @@ def test_config_has_both_scout_agents_and_a_minimum_score():
     assert config.models["scout_filter"].startswith("claude-haiku")
     assert config.models["scout"].startswith("claude-sonnet")
     assert {"scout_filter", "scout"} <= set(config.budgets)
-    assert config.jobs.min_score == 60
+    assert config.jobs.min_score == 30
 
 
 # --- compass jobs --scored ----------------------------------------------------------------------
@@ -310,17 +310,17 @@ def test_demo_shows_scores_and_reasons_without_claude(monkeypatch, capsys, tmp_p
     out, err = capsys.readouterr()
     assert err == ""
     assert "Claude isn't called" in out
-    assert "Best matches: 3 of 3 scoring 60 or higher" in out
+    assert "Best matches: 13 of 13 scoring 30 or higher" in out
     assert "90  Example Robotics: Software Engineer Intern" in out
     assert "A software engineering role, matching your first target." in out
     assert "[no visa sponsorship]" in out  # flagged, and still picked
-    assert "1 dropped by the first pass (--all lists them)" in out
+    assert "3 dropped by the first pass (--all lists them)" in out
     assert "Control systems work" not in out
     assert not (tmp_path / "untouched.db").exists()
 
     assert cli.main(["jobs", "--demo", "--scored", "--since", "7d", "--all"]) == 0
     out = capsys.readouterr().out
-    assert "## Dropped by the first pass (1)" in out and "Control systems work" in out
+    assert "## Dropped by the first pass (3)" in out and "Control systems work" in out
 
 
 def test_all_without_scored_is_refused(capsys):

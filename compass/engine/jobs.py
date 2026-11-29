@@ -4,7 +4,9 @@
 Lever posting, or share an apply link, company and title, or have the same company, a similar
 title and the same location. Titles are similar when their words match, ignoring order, "intern",
 filler words, and a season or year that only one of them states. The merged listing keeps the
-earliest `posted_at`, every flag, and every source.
+earliest `posted_at`, every flag, and every source. Lists also shorten company names ("Acme" for
+"Acme Systems"). Those stay separate here, since two companies can share a first word, but
+`without_name_variants` keeps the repeat out of a short list.
 
 **Location.** Kept if any of its places is in the US, or is remote without naming another
 country. A place Compass can't recognise doesn't count as US.
@@ -209,6 +211,18 @@ def _company_key(company: str) -> str:
     return re.sub(r"[^a-z0-9]", "", company.lower().removeprefix("the "))
 
 
+def _company_words(company: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", company.lower().removeprefix("the "))
+
+
+def _same_company(a: str, b: str) -> bool:
+    """The same name however it's spaced, or one name's words starting the other's."""
+    if _company_key(a) == _company_key(b):
+        return True
+    short, long = sorted((_company_words(a), _company_words(b)), key=len)
+    return bool(short) and long[:len(short)] == short
+
+
 def _posting(url: str) -> tuple[str, bool]:
     """(an identifier for the apply link, whether it names one posting for certain)."""
     parts = urlsplit(url)
@@ -247,6 +261,8 @@ _MORE = re.compile(r"\s*\+(\d+)\s*$")  # "Tampa, FL +2": two more places not lis
 def _place_set(job: Job) -> tuple[set[tuple[str, str]], int]:
     """The places named, and how many the listing says there are in all."""
     places = _places(job)
+    # A bare "United States" beside another place, as in "Remote; United States", adds nothing.
+    places = [p for p in places if _place_key(p) != ("", "")] or places
     hidden = sum(int(m[1]) for p in places if (m := _MORE.search(p)))
     return {_place_key(p) for p in places}, len(places) + hidden
 
@@ -325,6 +341,19 @@ def dedupe(jobs: Sequence[Job]) -> list[Job]:
     for i, job in enumerate(items):
         groups[find(i)].append(job)
     return sorted((_merge(g) for g in groups.values()), key=lambda j: j.id)
+
+
+def without_name_variants(jobs: Sequence[Job]) -> list[Job]:
+    """`jobs` in order, minus any that repeats an earlier one under a shorter or longer company
+    name: the same role in the same places."""
+    kept: list[tuple[Job, tuple, frozenset[str]]] = []
+    for job in jobs:
+        core, season = _title_key(job.title, job.company)
+        if not any(core == c and (season <= s or s <= season)
+                   and _same_company(job.company, other.company) and _same_places(job, other)
+                   for other, c, s in kept):
+            kept.append((job, core, season))
+    return [job for job, _, _ in kept]
 
 
 # --- filtering ------------------------------------------------------------------------------

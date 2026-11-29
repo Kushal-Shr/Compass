@@ -112,7 +112,7 @@ One result type for every source keeps the orchestrator's loop the same: fetch i
 3. **Estimate.** Automatic estimates for tasks without an override.
 4. **Plan.** `rank` → `free_gaps` → `plan_day` → `save_plan`.
 5. **Warnings** for the next 14 days.
-6. **Jobs** (phase 2+): upsert, `dedupe` → `filter_jobs` → scout (only unscored jobs) → `select_daily`.
+6. **Jobs** (phase 2+): upsert, `dedupe` → `filter_jobs` → scout (only unscored jobs) → `select_daily`. The job sources are fetched while step 1 runs, and a failure here never stops the brief.
 7. **Write.** `BriefData` is built by `views.py`. The writer agent writes the brief, and code checks it. Any failure falls back to `render_template`.
 8. **Save** `briefs/YYYY-MM-DD.md`, log one `runs` row, then (later phases) `compass check` and `compass deliver`.
 
@@ -167,7 +167,7 @@ prepare (code)  →  llm.call (one module)  →  verify (code)  →  fallback (c
 
 | Agent | Tier | Step | Code checks the output by | On failure |
 |---|---|---|---|---|
-| `writer` | Sonnet | 1.14 | Every due task and selected job appears by title, and missing ones are appended | Template brief |
+| `writer` | Sonnet | 1.14 | Every due task appears by title, and missing ones are appended. Code writes the internship section itself (2.9) | Template brief |
 | `scout_filter` | Haiku | 2.8 | Schema. The result is saved on the job, so it's never re-sent | Job stays unscored |
 | `scout` | Sonnet | 2.8 | Schema. `select_daily` picks in code and never pads | Fewer jobs, with a note |
 | `tailor` | Sonnet | 4.5 | Truthfulness diff (numbers, employers, technologies), preamble byte-identical | Bullet reverted |

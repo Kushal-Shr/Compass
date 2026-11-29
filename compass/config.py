@@ -80,6 +80,13 @@ class Planner(_Section):
         return self
 
 
+Repo = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")]
+
+
+class Jobs(_Section):
+    github_repos: list[Repo] = []  # "owner/name" of public internship lists
+
+
 class Config(_Section):
     timezone: str
     day_window: DayWindow
@@ -88,6 +95,7 @@ class Config(_Section):
     calendars: list[str] = Field(min_length=1)
     models: dict[str, str]  # agent name -> model ID
     budgets: dict[str, int] = {}  # agent name -> daily token budget (input + output)
+    jobs: Jobs = Jobs()
 
     @field_validator("budgets")
     @classmethod

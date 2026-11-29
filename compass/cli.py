@@ -15,8 +15,9 @@ from .agents.llm import LLM, LLMError
 from .config import Config, load_config, load_env
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, google_credentials
+from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
-from .connectors.demo import DemoSource
+from .connectors.demo import DemoSource, demo_github_source
 from .demo import DEMO_TODAY
 from .orchestrator import build_sources, morning, refresh
 from .store import Store
@@ -161,6 +162,31 @@ def _cmd_canvas_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_jobs_check(args: argparse.Namespace) -> int:
+    """Counts per list. Reads public READMEs (no login, `.env` not loaded) and saves nothing."""
+    config = load_config()
+    now = DEMO_TODAY if args.demo else datetime.now(config.tz)
+    if args.demo:
+        source = demo_github_source()
+    elif config.jobs.github_repos:
+        source = GitHubJobsSource(config.jobs.github_repos, config.tz, now)
+    else:
+        print("Add repos under jobs.github_repos in config.yaml first.", file=sys.stderr)
+        return 1
+    result = source.fetch(now, now)
+    print(f"{'List':<40} {'Open':>5} {'0-1 days':>9} {'2 days':>7} {'Closed':>7} {'Unread':>7}")
+    for s in source.last_stats:
+        if s.error:
+            print(f"{s.repo:<40} failed: {s.error}")
+            continue
+        print(f"{s.repo:<40} {s.open:>5} {s.recent:>9} {s.two_days:>7} {s.closed:>7} "
+              f"{s.unreadable:>7}")
+    fresh = sum((now.date() - j.posted_at.date()).days <= 1 for j in result.jobs if j.posted_at)
+    print(f"\n{len(result.jobs)} different listings, {fresh} posted today or yesterday. "
+          "The same job on two lists may count twice until step 2.7.")
+    return 1 if any(s.error for s in source.last_stats) else 0
+
+
 def _cmd_auth(args: argparse.Namespace) -> int:
     secrets = load_env()
     try:
@@ -260,6 +286,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("tasks", "list tasks with IDs, due dates and estimates", _cmd_tasks)
     check = sub.add_parser("canvas-check", help="count Canvas courses and upcoming assignments")
     check.set_defaults(func=_cmd_canvas_check)
+    add("jobs-check", "count internship listings in each source", _cmd_jobs_check)
     auth = sub.add_parser("auth", help="sign in to an account once")
     auth.add_argument("service", choices=["google"])
     auth.add_argument("--no-browser", action="store_true",

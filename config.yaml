@@ -31,3 +31,11 @@ budgets:
   writer: 100000
   scout: 300000
   inbox: 100000
+
+jobs:
+  # Public Summer 2027 internship lists on GitHub ("owner/name"), read from each README.
+  github_repos:
+    - SimplifyJobs/Summer2027-Internships
+    - vanshb03/Summer2027-Internships
+    - speedyapply/2027-SWE-College-Jobs
+    - speedyapply/2027-AI-College-Jobs

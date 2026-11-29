@@ -30,10 +30,10 @@
 <text xml:space="preserve" x="54.0" y="339.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#334155" text-anchor="start">GitHub · Greenhouse · Lever</text>
 <path d="M260.0,324.0 L285.0,324.0" fill="none" stroke="#334155" stroke-width="1.4" stroke-linejoin="round"/>
 <rect x="40.0" y="370.0" width="220.0" height="64.0" rx="10" fill="#F8FAFC" stroke="#64748B" stroke-width="1.5" stroke-dasharray="6 4"/>
-<text xml:space="preserve" x="54.0" y="396.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0F172A" text-anchor="start">Google Jobs · web</text>
+<text xml:space="preserve" x="54.0" y="396.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0F172A" text-anchor="start">Google Jobs</text>
 <rect x="211.6" y="381.0" width="38.4" height="18.0" rx="9" fill="#FFFFFF" stroke="#64748B" stroke-width="1"/>
 <text xml:space="preserve" x="230.8" y="393.6" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#64748B" text-anchor="middle">ph 4</text>
-<text xml:space="preserve" x="54.0" y="417.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#334155" text-anchor="start">search API · web search</text>
+<text xml:space="preserve" x="54.0" y="417.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#334155" text-anchor="start">search API</text>
 <path d="M260.0,402.0 L285.0,402.0" fill="none" stroke="#334155" stroke-width="1.4" stroke-linejoin="round"/>
 <rect x="40.0" y="448.0" width="220.0" height="64.0" rx="10" fill="#F8FAFC" stroke="#64748B" stroke-width="1.5" stroke-dasharray="6 4"/>
 <text xml:space="preserve" x="54.0" y="474.0" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0F172A" text-anchor="start">Microsoft Outlook</text>
@@ -65,14 +65,12 @@
 <text xml:space="preserve" x="616.0" y="214.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">jobs_ats</text>
 <rect x="662.3" y="198.0" width="98.5" height="24.0" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
 <text xml:space="preserve" x="711.5" y="214.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">jobs_google</text>
-<rect x="768.8" y="198.0" width="76.6" height="24.0" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
-<text xml:space="preserve" x="807.1" y="214.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">jobs_web</text>
-<rect x="853.4" y="198.0" width="69.2" height="24.0" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
-<text xml:space="preserve" x="888.0" y="214.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">outlook</text>
-<rect x="930.6" y="198.0" width="105.8" height="24.0" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
-<text xml:space="preserve" x="983.5" y="214.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">canvas_files</text>
-<rect x="1044.4" y="198.0" width="76.6" height="24.0" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
-<text xml:space="preserve" x="1082.7" y="214.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">overleaf</text>
+<rect x="768.8" y="198.0" width="69.2" height="24.0" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
+<text xml:space="preserve" x="803.4" y="214.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">outlook</text>
+<rect x="846.0" y="198.0" width="105.8" height="24.0" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
+<text xml:space="preserve" x="898.9" y="214.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">canvas_files</text>
+<rect x="959.8" y="198.0" width="76.6" height="24.0" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
+<text xml:space="preserve" x="998.1" y="214.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">overleaf</text>
 <rect x="346.0" y="230.0" width="47.3" height="24.0" rx="6" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.1"/>
 <text xml:space="preserve" x="369.6" y="246.3" font-family="'JetBrains Mono', 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="500" fill="#0F172A" text-anchor="middle">demo</text>
 <path d="M285.0,168.0 L330.0,168.0" fill="none" stroke="#334155" stroke-width="1.4" stroke-linejoin="round" marker-end="url(#arrow)"/>

@@ -78,3 +78,15 @@ def demo_events() -> list[Event]:
     for event_id, title, offset, start, end in _ONE_OFFS:
         events.append(Event(id=event_id, title=title, start=_at(offset, start), end=_at(offset, end)))
     return sorted(events, key=lambda e: (e.start, e.id))
+
+
+# A made-up internship list in the same shape as the real GitHub ones (ages count from DEMO_TODAY).
+DEMO_JOBS_README = """\
+| Company | Role | Location | Application | Age |
+|---|---|---|---|---|
+| Example Robotics | Software Engineer Intern | Austin, TX | <a href="https://example.com/jobs/1">Apply</a> | 0d |
+| ↳ | Data Engineer Intern | Remote - US | <a href="https://example.com/jobs/2">Apply</a> | 1d |
+| Sample Analytics | Machine Learning Intern | New York, NY | <a href="https://example.com/jobs/3">Apply</a> | 2d |
+| Placeholder Cloud | DevOps Intern | Toronto, Canada | <a href="https://example.com/jobs/4">Apply</a> | 5d |
+| Fictional Labs | Full Stack Intern | Seattle, WA | 🔒 | 1d |
+"""

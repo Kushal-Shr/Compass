@@ -593,5 +593,11 @@ def test_the_morning_workflow_keeps_personal_data_out_of_the_public_repo():
     assert workflow["permissions"] == {"contents": "read"}
     steps = workflow["jobs"]["brief"]["steps"]
     assert not any("upload" in step.get("uses", "") for step in steps)
-    runs = [step["run"] for step in steps if "compass brief" in step.get("run", "")]
-    assert runs == ['compass brief > "$RUNNER_TEMP/run.log" 2>&1']
+    # Anything that prints titles writes to the private log, never to the public one.
+    runs = [step["run"] for step in steps
+            if any(c in step.get("run", "") for c in ("compass brief", "compass check"))]
+    assert runs == ['compass brief > "$RUNNER_TEMP/run.log" 2>&1',
+                    'compass check >> "$RUNNER_TEMP/run.log" 2>&1']
+    names = [step.get("name", step.get("run")) for step in steps]
+    assert names.index("Write the brief") < names.index("Check nothing was missed") \
+        < names.index("Save to the state repo")  # a failed check still saves

@@ -11,7 +11,7 @@ import sys
 import tempfile
 from collections import Counter
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
 
@@ -32,11 +32,13 @@ from .demo import DEMO_TODAY
 from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection
 from .models import Job
 from .orchestrator import (
-    JobSearch, build_sources, fetch_jobs, find_internships, morning, refresh, scout_listings,
+    BriefCheck, JobSearch, SourceFailed, build_sources, check_brief, fetch_jobs, find_internships,
+    morning, refresh, scout_listings,
 )
-from .outputs.brief import FLAG_TEXT
+from .outputs.brief import FLAG_TEXT, day_label
 from .store import Store
 from .sync import SyncError, SyncResult, restore, save, sync
+from .views import DUE_SOON_DAYS
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
 DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real ones of the same date
@@ -186,6 +188,57 @@ def _cmd_log(args: argparse.Namespace) -> int:
     print(f"Logged {args.minutes} min on {task.id} ({where}). "
           f"{task.done_minutes} of {task.est_minutes} min done, {task.remaining_minutes} min left.")
     return 0
+
+
+def _print_check(result: BriefCheck, config: Config) -> None:
+    last = result.day + timedelta(days=DUE_SOON_DAYS - 1)
+    print(f"Unsubmitted assignments due {day_label(result.day)} through {day_label(last)}: "
+          f"{len(result.expected)}")
+    for t in result.expected:
+        local = t.due.astimezone(config.tz)
+        mark = "MISSING" if t in result.missing else "ok"
+        course = f" ({t.course})" if t.course else ""
+        print(f"  {mark:<7}  {t.title}{course} · due {day_label(local.date())} {local:%H:%M}")
+    if result.missing:
+        print(f"{len(result.missing)} of {len(result.expected)} are missing from the brief for "
+              f"{result.day}.")
+    else:
+        print(f"All of them are in the brief for {result.day}.")
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    """Exit 1 if the day's brief misses a Canvas assignment, or if that can't be checked."""
+    config = load_config()
+    with tempfile.TemporaryDirectory(prefix="compass-check-") as folder:
+        if args.demo:
+            # A fresh demo brief to check, kept in a temporary folder.
+            source, store, now = DemoSource(), Store(":memory:"), DEMO_TODAY
+            brief_dir = Path(folder)
+            morning([source], store, config, now, brief_dir=brief_dir)
+            clock = None
+        else:
+            secrets = load_env()
+            if not secrets.canvas_base_url or not secrets.canvas_token:
+                print("Set CANVAS_BASE_URL and CANVAS_TOKEN in .env first.", file=sys.stderr)
+                return 1
+            store, brief_dir = Store(DB_PATH), Path("briefs")
+            clock = lambda: datetime.now(config.tz)  # noqa: E731
+            now = clock()
+        day = args.date or now.astimezone(config.tz).date()
+        if not (brief_dir / f"{day}.md").is_file():
+            print(f"There's no brief for {day} on this computer, so nothing was checked."
+                  + ("" if args.demo else " Run `compass brief` first."), file=sys.stderr)
+            return 1
+        try:
+            if not args.demo:
+                source = CanvasSource(secrets.canvas_base_url,
+                                      secrets.canvas_token.get_secret_value(), config.tz)
+            result = check_brief(source, store, config, now, day, brief_dir, clock)
+        except (CanvasError, SourceFailed) as exc:
+            print(f"Check failed: {exc}", file=sys.stderr)
+            return 1
+    _print_check(result, config)
+    return 1 if result.missing else 0
 
 
 def _cmd_canvas_check(args: argparse.Namespace) -> int:
@@ -626,6 +679,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="don't call Claude: plain template, and new listings aren't scored")
     add("plan", "print today's plan as a table", _cmd_plan)
     add("tasks", "list tasks with IDs, due dates and estimates", _cmd_tasks)
+    verify = add("check", "check that a brief has every Canvas assignment due soon", _cmd_check)
+    verify.add_argument("--date", type=date.fromisoformat, metavar="YYYY-MM-DD",
+                        help="which day's brief (default today)")
     check = sub.add_parser("canvas-check", help="count Canvas courses and upcoming assignments")
     check.set_defaults(func=_cmd_canvas_check)
     add("jobs-check", "fetch and save internship listings, and count them by source",

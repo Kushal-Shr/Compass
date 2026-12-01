@@ -56,6 +56,13 @@ jobs:
           GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
           GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
         run: compass brief > "$RUNNER_TEMP/run.log" 2>&1
+      - name: Check nothing was missed
+        # Fails the run (GitHub then emails) if the brief lacks a Canvas assignment. It lists
+        # titles, so its output goes to the private log: see logs/last-run.log.
+        env:
+          CANVAS_BASE_URL: ${{ secrets.CANVAS_BASE_URL }}
+          CANVAS_TOKEN: ${{ secrets.CANVAS_TOKEN }}
+        run: compass check >> "$RUNNER_TEMP/run.log" 2>&1
       - name: Save to the state repo
         # Also after a failed brief, so its log can be read. Fails if no brief was written.
         if: ${{ !cancelled() && steps.restore.outcome == 'success' }}

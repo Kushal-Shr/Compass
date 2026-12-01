@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Compass privacy policy</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 17px/1.6 system-ui, sans-serif; max-width: 40rem; margin: 0 auto; padding: 2rem 1.25rem; }
+  h1, h2 { line-height: 1.25; }
+</style>
+</head>
+<body>
+<h1>Compass privacy policy</h1>
+<p>Last updated: December 1, 2026</p>
+
+<p>Compass is a personal study planner used by its developer, for their own accounts. This policy
+explains what it does with data from Google.</p>
+
+<h2>What Compass accesses</h2>
+<p>With read-only permission (<code>calendar.readonly</code>), Compass reads the list of calendars
+in the signed-in account, to find the ones it has been set up to use, and the events on those
+calendars from about the past week to the next two weeks. It can't create, change or delete
+calendars or events.</p>
+
+<h2>How the data is used</h2>
+<p>Event data is used only to plan study time around existing commitments and to show that plan to
+the user.</p>
+
+<h2>What is stored, and where</h2>
+<ul>
+  <li>For each event: an identifier, title, start and end time, and whether it lasts all day and
+  marks the time as busy. Guest lists, descriptions and locations aren't stored.</li>
+  <li>Daily plans and briefs, which can include event titles and times.</li>
+  <li>The Google sign-in token, so that Compass can read the calendar again later.</li>
+</ul>
+<p>These are kept on the user's own computer. If the user sets up scheduled runs, the same data is
+also processed on GitHub Actions, with the sign-in values held as encrypted secrets and any saved
+data kept in private storage that only the user controls.</p>
+
+<h2>Sharing</h2>
+<p>Compass uses Claude, an AI model from Anthropic:</p>
+<ul>
+  <li>To write the daily brief, it sends the day's plan, including event titles and times, to
+  Anthropic's API.</li>
+  <li>When the user asks about their plan in the Claude app with Compass connected, the plan,
+  including event titles and times, is sent to Claude to answer.</li>
+</ul>
+<p>Anthropic handles that data under its own terms and
+<a href="https://www.anthropic.com/legal/privacy">privacy policy</a>. Apart from this, and the
+services above that run Compass, Google data isn't shared with anyone. It is never sold or used
+for advertising.</p>
+
+<h2>Keeping and deleting data</h2>
+<p>Stored events are replaced each time Compass reads the calendar. Saved plans, briefs and the
+sign-in token remain until the user deletes them. Access can be withdrawn at any time on the
+<a href="https://myaccount.google.com/permissions">Google Account permissions page</a>; Compass
+then can't read the calendar any more.</p>
+
+<h2>Contact</h2>
+<p>Questions can be raised on the
+<a href="https://github.com/Kushal-Shr/Compass/issues">Compass issues page</a>.</p>
+
+<p><a href="./">About Compass</a></p>
+</body>
+</html>

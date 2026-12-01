@@ -59,6 +59,7 @@ This file is loaded at the start of every chat through `CLAUDE.md`, so new chats
 | `projects/subject-instructions.md` | Mentor instructions pasted into each subject Project (`{COURSE}`). The mentor leads, explains, shows examples and reviews, but never writes what gets submitted | yes |
 | `.pre-commit-config.yaml` | gitleaks secret scan on every commit | yes |
 | `scripts/google_auth.py` | One-time Google sign-in that prints the Actions secrets (user's terminal only) | yes |
+| `docs/index.html`, `docs/privacy.html` | Public homepage and privacy policy for Google's OAuth app, served by GitHub Pages at `https://kushal-shr.github.io/Compass/`. Everything in `docs/` is published there | yes |
 | `.github/workflows/test.yml` | Tests and demo smoke run on every push and pull request. Its logs are public | yes |
 | `.claude/settings.json`, `.claude/hooks/context-check.sh` | Stop hook that sends Claude back if tracked files changed without a CONTEXT.md update | yes |
 | `PLAN.md` | Just a pointer to `plan/`. Skip it | no |
@@ -100,7 +101,8 @@ The step files in `plan/` don't reflect D1–D7 yet. If a step conflicts with on
 - Canvas assignments with no online submission (`on_paper`, `none`) can never show as submitted, so they'll be flagged overdue after their due date. The real data has 6 `on_paper` assignments. Revisit after the shadow week (3.7) if it's noisy.
 - The Python 3.14 venv doesn't match the 3.12 convention.
 - The repo is public, so the phase 3 `state` branch (the database on Actions) can't live in it, and public Actions logs and artifacts must never contain personal data. Decide before phase 3: a separate private state repo (recommended) or an encrypted database.
-- The Google OAuth app may be in "Testing" status, where refresh tokens expire after 7 days (also tokens already issued then, so sign in again after publishing). The user's 3.2 task; unconfirmed.
+- The Google OAuth app is still in "Testing" (confirmed 2026-12-01), where refresh tokens expire after 7 days (also ones already issued, so sign in again after publishing). Publishing needs a homepage and privacy policy URL: pages written in `docs/` (`index.html`, `privacy.html`); the user has to merge them to `main`, turn on GitHub Pages (`main`, `/docs`), fill in Google's Branding page, publish the app and rerun `scripts/google_auth.py`.
+- That public privacy policy says what Compass reads, stores and sends to Anthropic, and that scheduled runs keep data in private storage. So 3.4 as written (state branch and artifacts in this public repo) must change, and the page needs updating if calendar data is used in a new way.
 - `config.yaml` is public and its protected-time titles are personal. A git-ignored local override would fix this if the user wants it.
 
 ## Open questions for the user

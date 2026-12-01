@@ -33,7 +33,7 @@ from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection, source_st
 from .models import Job
 from .orchestrator import (
     BriefCheck, JobSearch, SourceFailed, build_sources, check_brief, fetch_jobs, find_internships,
-    morning, refresh, scout_listings,
+    merge_job_finds, morning, refresh, scout_listings,
 )
 from .outputs.brief import FLAG_TEXT, day_label
 from .store import Store
@@ -412,6 +412,7 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
         print("profile.yaml not found. Copy profile.example.yaml to profile.yaml and fill it in.",
               file=sys.stderr)
         return 1
+    merge_job_finds(store)
     saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
     if not saved:
         print("No listings saved yet. Run `compass jobs-check` first.", file=sys.stderr)
@@ -447,6 +448,7 @@ def _cmd_jobs_stats(args: argparse.Namespace) -> int:
         now, store = DEMO_TODAY, _demo_store(config)
     else:
         now, store = datetime.now(config.tz), Store(DB_PATH)
+    merge_job_finds(store)
     saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
     if not saved:
         print("No listings saved yet. Run `compass jobs-check` first.", file=sys.stderr)
@@ -552,14 +554,26 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
         # Fake data in memory, planned at DEMO_TODAY, so there's a plan to serve.
         store, clock = Store(":memory:"), lambda: DEMO_TODAY
         refresh([DemoSource()], store, config, DEMO_TODAY)
+        fetch_jobs(demo_github_source(), demo_ats_source, store, config, DEMO_TODAY)
     else:
         # Reads what `compass brief` saved. No sources, so .env is never loaded here.
         store, clock = Store(DB_PATH), lambda: datetime.now(config.tz)
         _pull_if_stale(store, config, clock())
         if config.sync.repo:
             share = lambda: _share(config)  # noqa: E731
-    build_server(store, config, clock, share).run()
+    build_server(store, config, clock, share, _hunt_profile(args.demo)).run()
     return 0
+
+
+def _hunt_profile(demo: bool) -> Profile | None:
+    """For the internship hunt tool. Without one, the other tools still work."""
+    try:
+        return load_profile(DEMO_PROFILE if demo else "profile.yaml")
+    except FileNotFoundError:
+        print("No profile.yaml, so the internship hunt tool is off.", file=sys.stderr)
+    except (ValidationError, yaml.YAMLError):  # the error text would quote the profile
+        print("profile.yaml is invalid, so the internship hunt tool is off.", file=sys.stderr)
+    return None
 
 
 def _share(config: Config) -> bool:

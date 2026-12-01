@@ -22,7 +22,7 @@ EXPECTED = "Compass is connected. Local time: Mon 2026-11-30 07:05 CST"
 REPO = Path(__file__).resolve().parent.parent
 CONFIG = load_config(REPO / "config.yaml")
 READ_TOOLS = ["ping", "get_today_plan", "get_upcoming", "list_courses"]
-TOOLS = [*READ_TOOLS, "log_progress"]
+TOOLS = [*READ_TOOLS, "log_progress", "get_job_hunt", "log_job"]
 
 
 def demo_store() -> Store:

@@ -22,7 +22,9 @@ from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalSource, RefreshLogin
 from .connectors.jobs_ats import AtsJobsSource, board_from_url
 from .engine.estimate import auto_estimates
-from .engine.jobs import dedupe, filter_jobs
+from .engine.jobs import (
+    already_listed, check_find, dedupe, filter_jobs, find_to_job,
+)
 from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
 from .engine.warnings import Warning, check
@@ -96,6 +98,34 @@ def collect_job_boards(store: Store, now: datetime) -> int:
     return store.add_job_boards(list(found.values()), now)
 
 
+def merge_job_finds(store: Store) -> int:
+    """Put the chat finds among the saved listings, first seen when they were logged. Returns how
+    many are new there."""
+    return sum(store.upsert_job(find_to_job(find), find.found_at)
+               for find in store.get_job_finds())
+
+
+class LoggedFind(BaseModel):
+    job: Job
+    known: bool  # some source, or an earlier hunt, already had it
+    added: bool  # False: an earlier hunt logged it, so no new row
+
+
+def log_job_find(store: Store, company: str, title: str, location: str, url: str,
+                 posted_date: str, now: datetime) -> LoggedFind:
+    """Check a listing from a chat and keep it. Writes only to `job_finds` (D7). `now` is local.
+    Raises ValueError for a listing that isn't acceptable."""
+    find = check_find(company, title, location, url, posted_date, now)
+    job = find_to_job(find)
+    logged = [find_to_job(f) for f in store.get_job_finds()]
+    if already_listed(job, logged):
+        return LoggedFind(job=job, known=True, added=False)
+    saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    known = already_listed(job, saved)
+    store.add_job_find(find, now)
+    return LoggedFind(job=job, known=known, added=True)
+
+
 class JobsRun(BaseModel):
     results: list[SourceResult]  # the lists, then the company boards
     new: int                     # listings not seen before
@@ -113,6 +143,7 @@ def fetch_jobs(github: Source, ats: Callable[[list[JobBoard]], AtsJobsSource], s
     """
     [listed] = fetch_all([github], now, now)
     new = store.upsert_jobs(listed.jobs, now) if listed.ok else 0
+    merge_job_finds(store)  # before the boards: a chat find's link can reveal one
     collect_job_boards(store, now)
     source = ats(store.get_job_boards(limit=config.jobs.max_boards_per_run))
     [boards] = fetch_all([source], now, now)

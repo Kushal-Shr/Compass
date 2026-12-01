@@ -75,6 +75,18 @@ class Job(BaseModel):
     ids: list[str] = []      # every listing merged into this one; set by dedupe, not stored
 
 
+class JobFind(BaseModel):
+    """A listing logged from a chat hunt: a user row, kept as it was logged."""
+
+    id: str = ""  # a UUID, set by the store
+    company: str
+    title: str
+    location: str
+    url: str
+    posted_at: datetime  # local midnight of the date the page shows
+    found_at: datetime | None = None  # set by the store
+
+
 class Internships(BaseModel):
     """A day's internship list, as the scout and `select_daily` left it."""
 

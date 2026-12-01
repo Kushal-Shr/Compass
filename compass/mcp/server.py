@@ -22,8 +22,9 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from .. import views
-from ..config import Config
+from ..config import Config, Profile
 from ..models import Block, Task
+from ..orchestrator import log_job_find
 from ..store import Store
 
 _URL = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+", re.IGNORECASE)
@@ -43,9 +44,11 @@ def _json(data: dict) -> str:
 
 
 def build_server(store: Store, config: Config, clock: Callable[[], datetime],
-                 share: Callable[[], bool] | None = None) -> MCPServer:
+                 share: Callable[[], bool] | None = None,
+                 profile: Profile | None = None) -> MCPServer:
     """`clock` returns an aware datetime in the configured timezone. `share` uploads what was
-    just logged and says whether it worked. It must not print or raise."""
+    just logged and says whether it worked. It must not print or raise. `profile` is only for
+    `get_job_hunt`."""
     server = MCPServer("compass", log_level="WARNING")
 
     def when(dt: datetime) -> str:
@@ -66,6 +69,15 @@ def build_server(store: Store, config: Config, clock: Callable[[], datetime],
                 "due": when(t.due), "est_minutes": t.est_minutes,
                 "logged_minutes": t.done_minutes, "remaining_minutes": t.remaining_minutes,
                 "status": views.task_status(t, now)}
+
+    def uploaded(out: dict) -> dict:
+        """Share a new row, if sharing is on, and say how it went."""
+        if share is not None:
+            out["uploaded"] = share()
+            if not out["uploaded"]:
+                out["note"] = ("Saved on this laptop, but not uploaded yet. It uploads with the "
+                               "next log or `compass sync`.")
+        return out
 
     @server.tool()
     def ping() -> str:
@@ -140,11 +152,45 @@ def build_server(store: Store, config: Config, clock: Callable[[], datetime],
         out = {"task_id": t.id, "title": _text(t.title), "logged_now": minutes,
                "logged_minutes": t.done_minutes, "est_minutes": t.est_minutes,
                "remaining_minutes": t.remaining_minutes}
-        if share is not None:  # after reading the task: sharing can replace the task table
-            out["uploaded"] = share()
-            if not out["uploaded"]:
-                out["note"] = ("Saved on this laptop, but not uploaded yet. It uploads with the "
-                               "next log or `compass sync`.")
-        return _json(out)
+        return _json(uploaded(out))  # after reading the task: sharing can replace the table
+
+    @server.tool(structured_output=False)
+    async def get_job_hunt() -> str:
+        """For an internship hunt: what to search for, the oldest posting date accepted, the
+        sites Compass already covers, and recent listings it already has. Call it before
+        searching."""
+        if profile is None:
+            raise ToolError("Compass has no usable profile. Tell the user to copy "
+                            "profile.example.yaml to profile.yaml, fill it in, and restart "
+                            "Claude Desktop.")
+        hunt = views.job_hunt(store, profile, config, clock())
+        return _json({
+            "roles": hunt.roles, "locations": hunt.locations, "season": hunt.season,
+            "country": "United States (including remote roles open to the US)",
+            "today": hunt.today.isoformat(),
+            "oldest_posted_date_accepted": hunt.earliest.isoformat(),
+            "already_covered": {
+                "company_boards": "Greenhouse and Lever boards Compass already watches",
+                "github_lists": hunt.github_lists},
+            "known_listings": [{"company": _text(company), "url": url}
+                               for company, url in hunt.known],
+            "known_listings_not_shown": hunt.known_left_out})
+
+    @server.tool(structured_output=False)
+    async def log_job(company: str, title: str, location: str, url: str,
+                      posted_date: str) -> str:
+        """Save one internship posting you opened and read. `url` is its https link,
+        `posted_date` the date the page shows, as YYYY-MM-DD (never guess one), and `location`
+        "City, ST" or "Remote". Entries can't be edited or removed. `already_known` means Compass
+        had it already. If the result says `uploaded` is false, the entry is saved: don't log it
+        again."""
+        try:
+            found = log_job_find(store, company, title, location, url, posted_date,
+                                 clock().astimezone(config.tz))
+        except ValueError as exc:
+            raise ToolError(f"{exc}. Nothing was logged.") from None
+        out = {"company": _text(found.job.company), "title": _text(found.job.title),
+               "logged": found.added, "already_known": found.known}
+        return _json(uploaded(out) if found.added else out)
 
     return server

@@ -4,17 +4,21 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 from pydantic import BaseModel
 
-from .config import Config
+from .config import Config, Profile
+from .engine.jobs import DEFAULT_HOURS, dedupe, filter_jobs, find_to_job
 from .engine.warnings import Warning, check
 from .models import DayPlan, Internships, Task
 from .store import Store
 
 DUE_SOON_DAYS = 14  # also how far ahead sources are fetched, so nothing later is complete
+
+HUNT_KNOWN_CAP = 100  # known listings given to a hunt, to keep the chat's usage down
+_CHECKED_BOARDS = {"greenhouse", "lever"}
 
 Status = Literal["open", "overdue", "missing"]
 
@@ -118,3 +122,35 @@ def upcoming(store: Store, config: Config, now: datetime, days: int = 7,
         ids = {t.id for t in tasks}
         warnings = [w for w in warnings if w.task_id is None or w.task_id in ids]
     return Upcoming(tasks=due_soon(tasks, now, days), warnings=warnings, course=course)
+
+
+class JobHunt(BaseModel):
+    """What a chat hunt is told. From the profile: roles, locations and season only."""
+
+    roles: list[str]
+    locations: list[str]
+    season: str
+    today: date
+    earliest: date               # the oldest posting date that's accepted
+    github_lists: list[str]      # read by Compass already, as are known company boards
+    known: list[tuple[str, str]]  # (company, link) of recent listings, to skip
+    known_left_out: int
+
+
+def job_hunt(store: Store, profile: Profile, config: Config, now: datetime) -> JobHunt:
+    """The search brief for a hunt. Known listings are the recent ones a hunt could run into:
+    chat finds first, then the rest, newest first. Company boards are left out, since the hunt is
+    told to skip those sites."""
+    local = now.astimezone(config.tz)
+    saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    finds = [find_to_job(f) for f in store.get_job_finds()]
+    ids = {j.id for j in saved}
+    recent = filter_jobs(dedupe(saved + [j for j in finds if j.id not in ids]), profile, local)
+    recent = [j for j in recent if j.url and not set(j.sources) <= _CHECKED_BOARDS]
+    recent.sort(key=lambda j: "chat" not in j.sources)  # stable: newest first within each
+    return JobHunt(
+        roles=profile.roles, locations=profile.locations, season=profile.season,
+        today=local.date(), earliest=local.date() - timedelta(days=DEFAULT_HOURS // 24 - 1),
+        github_lists=config.jobs.github_repos,
+        known=[(j.company, j.url) for j in recent[:HUNT_KNOWN_CAP]],
+        known_left_out=max(len(recent) - HUNT_KNOWN_CAP, 0))

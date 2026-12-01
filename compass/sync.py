@@ -2,7 +2,7 @@
 
 The shared copy of `compass.db` lives on the `state` branch of a private git repo (`sync.repo` in
 config.yaml), never in the public code repo. The scheduled run owns it. The laptop only adds the
-user's own rows (D5: progress and estimate overrides, append-only with UUIDs):
+user's own rows (D5: progress, estimate overrides and chat job finds, append-only with UUIDs):
 
 1. Clone `state` into a temporary folder.
 2. Copy the local user rows it doesn't have into that copy.
@@ -18,7 +18,7 @@ The scheduled run (`compass state restore` and `compass state save`) starts from
 database and uploads its own back, with the day's brief and the run's log. Its derived data wins.
 User rows the laptop added meanwhile are merged in first, also after a rejected push.
 
-A full sync also runs by itself after each log (`compass log` and the MCP `log_progress` tool).
+A full sync also runs by itself after each log (`compass log` and the MCP `log_*` tools).
 
 Git only runs inside temporary folders, so the Compass checkout is never touched.
 """

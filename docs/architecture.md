@@ -136,7 +136,7 @@ Each one is a function in `orchestrator.py` wrapped the same way: start time, tr
 | `jobs`, `job_boards` | 2.4, 2.6 | pipeline | derived |
 | `internship_lists` | 2.10 | pipeline | derived: each day's picks as shown |
 | `estimate_overrides` | D5 | **user** | append-only, UUID, latest wins |
-| `job_sources`, `api_usage` | 4.1, 4.2 | pipeline | derived |
+| `api_usage` | 4.2 | pipeline | derived |
 | `job_finds` | 4.3 (D8) | **user** | append-only, UUID, logged from a chat |
 | `application_events` | 4.8 (D5) | **user** | append-only, UUID. The current status is the latest row |
 | `emails` | 5.2 | pipeline | derived, snippets only |

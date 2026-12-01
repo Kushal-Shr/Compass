@@ -72,6 +72,7 @@ class Job(BaseModel):
     reason: str = ""                    # why it was dropped, or why it got its score
     flags: list[str] = []    # "citizenship", "no_sponsorship", "advanced_degree": shown, never hidden
     sources: list[str] = []  # every source of a merged listing; set by dedupe, not stored
+    ids: list[str] = []      # every listing merged into this one; set by dedupe, not stored
 
 
 class Internships(BaseModel):

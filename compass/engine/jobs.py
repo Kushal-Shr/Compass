@@ -27,11 +27,11 @@ import unicodedata
 from collections import defaultdict
 from collections.abc import Sequence
 from datetime import datetime, time, timedelta
-from typing import Literal
+from typing import Literal, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 from ..config import Profile
-from ..models import Job
+from ..models import Internships, Job
 
 DEFAULT_HOURS = 48
 Reason = Literal["location", "unknown location", "season", "age"]
@@ -296,6 +296,7 @@ def _merge(group: list[Job]) -> Job:
         "first_seen": min((j.first_seen for j in group if j.first_seen), default=None),
         "flags": sorted({f for j in group for f in j.flags}),
         "sources": sorted({s for j in group for s in (j.sources or [j.source])}),
+        "ids": sorted({i for j in group for i in (j.ids or [j.id])}),
         "score": judged.score, "screen": judged.screen, "reason": judged.reason,
     })
 
@@ -412,3 +413,43 @@ def group_by_age(jobs: Sequence[Job], now: datetime) -> dict[str, list[Job]]:
         else:
             groups.setdefault("older", []).append(job)
     return groups
+
+
+# --- source stats ---------------------------------------------------------------------------
+
+class SourceCount(NamedTuple):
+    source: str
+    found: int        # jobs this source had
+    only: int         # of those, ones no other source had
+    listed: int       # of those found, ones that reached a daily list
+    only_listed: int  # of those listed, ones no other source had
+
+
+class SourceStats(NamedTuple):
+    sources: list[SourceCount]  # most jobs first
+    jobs: int                   # after merging duplicates
+    listed: int                 # of those, on a daily list
+    undated: int                # left out: no posting date, so in no window
+
+
+def source_stats(jobs: Sequence[Job], lists: Sequence[Internships], now: datetime,
+                 days: int) -> SourceStats:
+    """What each source added among jobs posted in the last `days` days.
+
+    A job found by several sources counts for each, and is "only" for none. `lists` are the
+    saved daily lists: a job is on one if any listing merged into it was picked.
+    """
+    picked = {i for found in lists for pick in found.picks for i in (pick.ids or [pick.id])}
+    merged = dedupe(jobs)
+    recent = [j for j in merged
+              if j.posted_at is not None and _recent(j, now, days * 24)]
+    on_list = [not picked.isdisjoint(j.ids) for j in recent]
+    counts: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    for job, listed in zip(recent, on_list):
+        only = len(job.sources) == 1
+        for source in job.sources:
+            for column, counted in enumerate((True, only, listed, only and listed)):
+                counts[source][column] += counted
+    rows = sorted((SourceCount(source, *c) for source, c in counts.items()),
+                  key=lambda r: (-r.found, r.source))
+    return SourceStats(rows, len(recent), sum(on_list), sum(j.posted_at is None for j in merged))

@@ -457,6 +457,14 @@ class Store:
             "SELECT data FROM internship_lists WHERE date=?", (day.isoformat(),)).fetchone()
         return Internships.model_validate_json(row["data"]) if row else None
 
+    def get_internship_lists(self, since: date) -> dict[date, Internships]:
+        """The saved daily lists dated `since` or later, oldest first."""
+        rows = self.db.execute(
+            "SELECT date, data FROM internship_lists WHERE date >= ? ORDER BY date",
+            (since.isoformat(),))
+        return {date.fromisoformat(r["date"]): Internships.model_validate_json(r["data"])
+                for r in rows}
+
     def add_job_boards(self, boards: list[JobBoard], now: datetime) -> int:
         """Add boards that aren't known yet. Known ones are left as they are. Returns how many."""
         with self.db:

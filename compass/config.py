@@ -89,7 +89,21 @@ class Jobs(_Section):
     min_score: int = Field(60, ge=0, le=100)  # listings scoring lower aren't picked for the day
 
 
+class Sync(_Section):
+    repo: str = ""  # git URL of a PRIVATE repo for the shared database; empty turns sync off
+
+    @field_validator("repo")
+    @classmethod
+    def _no_login_in_url(cls, value: str) -> str:
+        if re.match(r"^https?://[^/]*@", value):
+            raise ValueError("sync.repo must not contain a user name or token: config.yaml is "
+                             "public")
+        return value
+
+
 class Config(_Section):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
     timezone: str
     day_window: DayWindow
     protected: list[Protected] = []
@@ -98,6 +112,7 @@ class Config(_Section):
     models: dict[str, str]  # agent name -> model ID
     budgets: dict[str, int] = {}  # agent name -> daily token budget (input + output)
     jobs: Jobs = Jobs()
+    sync: Sync = Sync()
 
     @field_validator("budgets")
     @classmethod

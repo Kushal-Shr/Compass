@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
+from pathlib import Path
 
 from .models import Block, Change, DayPlan, Event, Internships, Job, JobBoard, Task
 
@@ -95,6 +98,10 @@ MIGRATIONS = [
 
 PROGRESS_MINUTES = (1, 600)  # one entry: at least a minute, at most ten hours
 
+# Tables of things the user typed (D5): append-only rows with a UUID `id`. Sync only ever adds to
+# them. Every other table is derived and can be replaced. A new user table must be listed here.
+USER_TABLES = ("progress", "estimate_overrides")
+
 # Task fields compared for change detection.
 TRACKED = ("title", "due", "points", "submitted")
 
@@ -132,6 +139,85 @@ class Store:
     @property
     def version(self) -> int:
         return self.db.execute("PRAGMA user_version").fetchone()[0]
+
+    @staticmethod
+    def version_of(path: str) -> int | None:
+        """A database file's schema version, without changing it. None if it isn't a Compass
+        database."""
+        if not Path(path).is_file():
+            return None
+        db = sqlite3.connect(path)
+        try:
+            found = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks'").fetchone()
+            return db.execute("PRAGMA user_version").fetchone()[0] if found else None
+        except sqlite3.DatabaseError:
+            return None
+        finally:
+            db.close()
+
+    def close(self) -> None:
+        self.db.close()
+
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def backup_to(self, path: str) -> None:
+        """A complete copy through SQLite. Copying the file can miss writes still in the WAL."""
+        copy = sqlite3.connect(path)
+        try:
+            self.db.backup(copy)
+        finally:
+            copy.close()
+
+    @contextmanager
+    def _attached(self, path: str) -> Iterator[None]:
+        """Attach another database as `other` for one transaction that locks out other writers."""
+        self.db.execute("ATTACH DATABASE ? AS other", (path,))
+        try:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self.db.commit()
+            except BaseException:
+                self.db.rollback()
+                raise
+        finally:
+            self.db.execute("DETACH DATABASE other")
+
+    def _columns(self, table: str) -> str:
+        return ", ".join(r["name"] for r in self.db.execute(f"PRAGMA main.table_info({table})"))
+
+    def _add_rows(self, table: str) -> int:
+        columns = self._columns(table)
+        return self.db.execute(
+            f"INSERT INTO main.{table} ({columns}) SELECT {columns} FROM other.{table}"
+            f" WHERE id NOT IN (SELECT id FROM main.{table}) ORDER BY rowid").rowcount
+
+    def add_user_rows(self, path: str) -> int:
+        """Add the user rows in the database at `path` that aren't here yet. Returns how many.
+        Both must have the current schema."""
+        with self._attached(path):
+            return sum(self._add_rows(table) for table in USER_TABLES)
+
+    def adopt(self, path: str) -> None:
+        """Take the database at `path` as the truth for derived tables, in one transaction. User
+        rows here are kept, and its missing ones added. Both must have the current schema."""
+        with self._attached(path):
+            tables = [r["name"] for r in self.db.execute(
+                "SELECT name FROM main.sqlite_master WHERE type='table'"
+                " AND name NOT LIKE 'sqlite_%'")]
+            for table in tables:
+                if table in USER_TABLES:
+                    self._add_rows(table)
+                    continue
+                columns = self._columns(table)
+                self.db.execute(f"DELETE FROM main.{table}")
+                self.db.execute(f"INSERT INTO main.{table} ({columns})"
+                                f" SELECT {columns} FROM other.{table} ORDER BY rowid")
 
     def upsert_task(self, t: Task, now: datetime) -> list[Change]:
         """Insert or update a task; return the tracked-field changes.

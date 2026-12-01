@@ -5,7 +5,10 @@ from __future__ import annotations
 import argparse
 import os
 import socket
+import sqlite3
+import subprocess
 import sys
+import tempfile
 from collections import Counter
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
@@ -33,10 +36,12 @@ from .orchestrator import (
 )
 from .outputs.brief import FLAG_TEXT
 from .store import Store
+from .sync import SyncError, SyncResult, sync
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
 DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real ones of the same date
 DEMO_PROFILE = "profile.example.yaml"      # made-up, so --demo never reads the real profile
+STARTUP_SYNC_TIMEOUT = 15  # seconds per git command: Claude Desktop is waiting for the server
 
 
 class Run(NamedTuple):
@@ -451,7 +456,62 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     else:
         # Reads what `compass brief` saved. No sources, so .env is never loaded here.
         store, clock = Store(DB_PATH), lambda: datetime.now(config.tz)
+        _pull_if_stale(store, config, clock())
     build_server(store, config, clock).run()
+    return 0
+
+
+def _pull_if_stale(store: Store, config: Config, now: datetime) -> None:
+    """With no plan saved for today, fetch the shared database. Never stops the server."""
+    if not config.sync.repo or store.get_plan(now.astimezone(config.tz).date()) is not None:
+        return
+    try:
+        sync(config.sync.repo, DB_PATH, push=False, timeout=STARTUP_SYNC_TIMEOUT)
+    except (SyncError, sqlite3.Error, OSError) as exc:
+        print(f"Sync skipped: {exc}", file=sys.stderr)
+
+
+def _sync_message(result: SyncResult) -> str:
+    if result.outcome == "created":
+        return "Created the shared database from the one on this laptop."
+    if result.outcome == "pushed":
+        return (f"Shared {result.pushed} new entries from this laptop, and updated the local "
+                "database.")
+    if result.outcome == "no_state":
+        return "There's no shared database yet, so nothing changed."
+    unsent = (f" {result.unsent} entries are only on this laptop: run `compass sync` to share "
+              "them." if result.unsent else "")
+    return "Updated the local database from the shared one." + unsent
+
+
+def _demo_sync(config: Config, pull_only: bool) -> None:
+    """A pretend shared repo in a temporary folder: create it, log some time, sync again."""
+    with tempfile.TemporaryDirectory(prefix="compass-demo-") as folder:
+        repo, db = Path(folder) / "shared.git", str(Path(folder) / "laptop.db")
+        subprocess.run(["git", "init", "--quiet", "--bare", str(repo)], check=True,
+                       capture_output=True)
+        with Store(db) as store:
+            refresh([DemoSource()], store, config, DEMO_TODAY)
+        print(_sync_message(sync(str(repo), db)))
+        with Store(db) as store:
+            store.add_progress("demo:110", 45, "demo", "cli", DEMO_TODAY)
+        print("Logged 45 min on demo:110.")
+        print(_sync_message(sync(str(repo), db, push=not pull_only)))
+
+
+def _cmd_sync(args: argparse.Namespace) -> int:
+    config = load_config()
+    try:
+        if args.demo:
+            _demo_sync(config, args.pull_only)
+            return 0
+        if not config.sync.repo:
+            print("Set sync.repo in config.yaml to your private state repo.", file=sys.stderr)
+            return 1
+        print(_sync_message(sync(config.sync.repo, DB_PATH, push=not args.pull_only)))
+    except (SyncError, sqlite3.Error) as exc:
+        print(f"Sync failed: {exc}", file=sys.stderr)
+        return 1
     return 0
 
 
@@ -538,6 +598,9 @@ def build_parser() -> argparse.ArgumentParser:
     dash = add("dashboard", "show today's plan, deadlines and internships in the browser",
                _cmd_dashboard)
     dash.add_argument("--port", type=_port, default=8765, help="local port (default 8765)")
+    syncing = add("sync", "share compass.db with the scheduled run", _cmd_sync)
+    syncing.add_argument("--pull-only", action="store_true",
+                         help="only update this laptop: upload nothing")
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)

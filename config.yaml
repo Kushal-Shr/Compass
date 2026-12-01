@@ -48,3 +48,7 @@ jobs:
   max_boards_per_run: 150
   # The day's list takes the best listings scoring at least this (0-100), up to 20.
   min_score: 30
+
+# Where `compass sync` keeps compass.db: a PRIVATE repo, never this public one.
+sync:
+  repo: https://github.com/Kushal-Shr/compass-state.git

@@ -44,6 +44,7 @@ DB_PATH = "compass.db"   # git-ignored (*.db)
 DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real ones of the same date
 DEMO_PROFILE = "profile.example.yaml"      # made-up, so --demo never reads the real profile
 STARTUP_SYNC_TIMEOUT = 15  # seconds per git command: Claude Desktop is waiting for the server
+LOG_SYNC_TIMEOUT = 15      # the same for the upload after logging: someone is waiting
 
 
 class Run(NamedTuple):
@@ -186,7 +187,10 @@ def _cmd_log(args: argparse.Namespace) -> int:
     task = next(t for t in run.store.get_tasks() if t.id == args.task_id)
     where = "demo database, not saved" if run.demo else DB_PATH
     print(f"Logged {args.minutes} min on {task.id} ({where}). "
-          f"{task.done_minutes} of {task.est_minutes} min done, {task.remaining_minutes} min left.")
+          f"{task.done_minutes} of {task.est_minutes} min done, {task.remaining_minutes} min left.",
+          flush=True)
+    if not run.demo and run.config.sync.repo and _share(run.config):
+        print("Uploaded to the shared database.")
     return 0
 
 
@@ -502,6 +506,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     config = load_config()
     from .mcp.server import build_server  # imported here: only this command needs the MCP SDK
 
+    share = None
     if args.demo:
         # Fake data in memory, planned at DEMO_TODAY, so there's a plan to serve.
         store, clock = Store(":memory:"), lambda: DEMO_TODAY
@@ -510,8 +515,21 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
         # Reads what `compass brief` saved. No sources, so .env is never loaded here.
         store, clock = Store(DB_PATH), lambda: datetime.now(config.tz)
         _pull_if_stale(store, config, clock())
-    build_server(store, config, clock).run()
+        if config.sync.repo:
+            share = lambda: _share(config)  # noqa: E731
+    build_server(store, config, clock, share).run()
     return 0
+
+
+def _share(config: Config) -> bool:
+    """Upload what was just logged. A failure is explained on stderr, and the entry stays here."""
+    try:
+        sync(config.sync.repo, DB_PATH, timeout=LOG_SYNC_TIMEOUT)
+    except (SyncError, sqlite3.Error, OSError) as exc:
+        print(f"Saved on this laptop, but not uploaded: {exc} It uploads with the next log or "
+              "`compass sync`.", file=sys.stderr)
+        return False
+    return True
 
 
 def _pull_if_stale(store: Store, config: Config, now: datetime) -> None:

@@ -2,7 +2,8 @@
 and clock. It formats what `views` returns and holds no logic of its own.
 
 Only `log_*` tools write, and only by adding rows to append-only user tables (D7). Every other
-tool is read-only.
+tool is read-only. After a row is added, the entry point's `share` (if any) uploads it, which
+also refreshes the local database from the shared one.
 
 Stdout carries the protocol, so nothing here may print. Use `logging`, which writes to stderr.
 
@@ -41,8 +42,10 @@ def _json(data: dict) -> str:
     return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
 
 
-def build_server(store: Store, config: Config, clock: Callable[[], datetime]) -> MCPServer:
-    """`clock` returns an aware datetime in the configured timezone."""
+def build_server(store: Store, config: Config, clock: Callable[[], datetime],
+                 share: Callable[[], bool] | None = None) -> MCPServer:
+    """`clock` returns an aware datetime in the configured timezone. `share` uploads what was
+    just logged and says whether it worked. It must not print or raise."""
     server = MCPServer("compass", log_level="WARNING")
 
     def when(dt: datetime) -> str:
@@ -124,7 +127,8 @@ def build_server(store: Store, config: Config, clock: Callable[[], datetime]) ->
         """Record time the user says they spent on a task (1 to 600 minutes) and return the time
         remaining. Only log a number the user gave you. Each call adds a new entry that can't be
         edited or removed, so log a session once. Get task_id from get_today_plan or
-        get_upcoming."""
+        get_upcoming. If the result says `uploaded` is false, the entry is saved: don't log it
+        again, and pass the note on to the user."""
         try:
             store.add_progress(task_id, minutes, note, "mcp", clock())
         except KeyError:
@@ -133,8 +137,14 @@ def build_server(store: Store, config: Config, clock: Callable[[], datetime]) ->
         except ValueError as exc:
             raise ToolError(f"{exc}. Nothing was logged.") from None
         t = next(t for t in store.get_tasks() if t.id == task_id)
-        return _json({"task_id": t.id, "title": _text(t.title), "logged_now": minutes,
-                      "logged_minutes": t.done_minutes, "est_minutes": t.est_minutes,
-                      "remaining_minutes": t.remaining_minutes})
+        out = {"task_id": t.id, "title": _text(t.title), "logged_now": minutes,
+               "logged_minutes": t.done_minutes, "est_minutes": t.est_minutes,
+               "remaining_minutes": t.remaining_minutes}
+        if share is not None:  # after reading the task: sharing can replace the task table
+            out["uploaded"] = share()
+            if not out["uploaded"]:
+                out["note"] = ("Saved on this laptop, but not uploaded yet. It uploads with the "
+                               "next log or `compass sync`.")
+        return _json(out)
 
     return server

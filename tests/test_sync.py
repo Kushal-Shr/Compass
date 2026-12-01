@@ -1,16 +1,21 @@
 """`compass sync` against bare git repos in temporary folders. No network."""
 
+import asyncio
+import json
 import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 import yaml
+from mcp import Client
 from pydantic import ValidationError
 
 from compass import cli, sync as syncing
-from compass.config import Config, load_config
+from compass.config import Config, Secrets, load_config
 from compass.demo import DEMO_TODAY
+from compass.mcp import server as mcp_server
+from compass.mcp.server import build_server
 from compass.models import Block, DayPlan, Task
 from compass.store import MIGRATIONS, USER_TABLES, Store
 from compass.sync import SyncError, restore, save, sync
@@ -540,6 +545,109 @@ def test_saving_the_same_files_again_adds_no_commit(remote, laptop, tmp_path):
     count = commits(remote)
     save(remote, laptop, files, with_db=False)
     assert commits(remote) == count
+
+
+# --- automatic upload after logging ----------------------------------------------------------
+
+def logging_server(laptop: str, config: Config, share=None):
+    return build_server(Store(laptop), config, lambda: NOW, share)
+
+
+def log(server, minutes=30, task_id="demo:1"):
+    async def run():
+        async with Client(server, raise_exceptions=True) as client:
+            return await client.call_tool("log_progress",
+                                          {"task_id": task_id, "minutes": minutes})
+
+    return asyncio.run(run())
+
+
+def test_compass_log_uploads_the_entry(tmp_path, remote, laptop, monkeypatch, capsys):
+    sync(remote, laptop)
+    write_config(tmp_path, remote)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "DB_PATH", laptop)
+    monkeypatch.setattr(cli, "load_env", lambda *a, **k: Secrets())
+    assert cli.main(["log", "demo:1", "35", "outline"]) == 0
+    assert "Uploaded to the shared database." in capsys.readouterr().out
+    assert progress(shared(remote, tmp_path) / "compass.db") == [("demo:1", 35, "outline")]
+
+
+def test_compass_log_keeps_the_entry_when_the_upload_fails(tmp_path, laptop, monkeypatch, capsys):
+    write_config(tmp_path, str(tmp_path / "nowhere.git"))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "DB_PATH", laptop)
+    monkeypatch.setattr(cli, "load_env", lambda *a, **k: Secrets())
+    assert cli.main(["log", "demo:1", "35"]) == 0
+    out, err = capsys.readouterr()
+    assert "Logged 35 min" in out and "Uploaded" not in out
+    assert "Saved on this laptop, but not uploaded: Couldn't reach the sync repo" in err
+    assert progress(laptop) == [("demo:1", 35, "")]
+
+
+@pytest.mark.parametrize("args", [["log", "demo:110", "20", "--demo"], ["log", "demo:nope", "20"]])
+def test_demo_and_rejected_logs_upload_nothing(monkeypatch, tmp_path, args):
+    monkeypatch.chdir(REPO)
+    monkeypatch.setattr(cli, "DB_PATH", str(tmp_path / "x.db"))
+    monkeypatch.setattr(cli, "load_env", lambda *a, **k: Secrets())
+    monkeypatch.setattr(cli, "_share", lambda config: pytest.fail("uploaded"))
+    cli.main(args)
+
+
+def test_a_chat_log_is_uploaded(remote, laptop, tmp_path, capsys):
+    sync(remote, laptop)
+    server = logging_server(laptop, CONFIG, share=lambda: cli._share(with_sync_repo(remote)))
+    cli_db, cli.DB_PATH = cli.DB_PATH, laptop
+    try:
+        result = json.loads(log(server).content[0].text)
+    finally:
+        cli.DB_PATH = cli_db
+    assert result["uploaded"] is True and "note" not in result
+    assert result["logged_minutes"] == 30
+    assert progress(shared(remote, tmp_path) / "compass.db") == [("demo:1", 30, "")]
+    assert capsys.readouterr().out == ""  # stdout belongs to the protocol
+
+
+def test_a_chat_log_says_when_it_wasnt_uploaded(laptop):
+    result = json.loads(log(logging_server(laptop, CONFIG, share=lambda: False)).content[0].text)
+    assert result["uploaded"] is False and "not uploaded yet" in result["note"]
+    assert progress(laptop) == [("demo:1", 30, "")]
+
+
+def test_the_answer_survives_a_sync_that_drops_the_task(remote, laptop, tmp_path, monkeypatch):
+    """The shared database may not know a task only this laptop has fetched."""
+    sync(remote, laptop)
+    with Store(laptop) as store:
+        store.upsert_task(essay("Only here", "demo:9"), NOW)
+    monkeypatch.setattr(cli, "DB_PATH", laptop)
+    server = logging_server(laptop, CONFIG, share=lambda: cli._share(with_sync_repo(remote)))
+    result = log(server, task_id="demo:9")
+    assert not result.is_error
+    assert json.loads(result.content[0].text)["title"] == "Only here"
+    assert progress(shared(remote, tmp_path) / "compass.db") == [("demo:9", 30, "")]
+
+
+def test_a_rejected_chat_log_uploads_nothing(laptop):
+    server = logging_server(laptop, CONFIG, share=lambda: pytest.fail("uploaded"))
+    assert log(server, minutes=0).is_error
+
+
+@pytest.mark.parametrize("repo, demo, shares", [("somewhere", False, True), ("", False, False),
+                                                ("somewhere", True, False)])
+def test_the_mcp_command_uploads_only_real_logs_with_a_repo(tmp_path, monkeypatch, repo, demo,
+                                                            shares):
+    write_config(tmp_path, repo)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "_pull_if_stale", lambda *a: None)
+    given = []
+
+    def build(store, config, clock, share=None):
+        given.append(share)
+        return type("Server", (), {"run": lambda self: None})()
+
+    monkeypatch.setattr(mcp_server, "build_server", build)
+    assert cli.main(["mcp", *(["--demo"] if demo else [])]) == 0
+    assert (given[0] is not None) == shares
 
 
 def today_brief(folder: Path) -> Path:

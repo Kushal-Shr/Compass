@@ -158,6 +158,9 @@ class Secrets(BaseModel):
     canvas_base_url: str | None = None
     canvas_token: SecretStr | None = None
     google_client_file: str | None = None
+    google_client_id: str | None = None  # these three replace token.json where there's no browser
+    google_client_secret: SecretStr | None = None
+    google_refresh_token: SecretStr | None = None
     anthropic_api_key: SecretStr | None = None
 
     def __repr__(self) -> str:
@@ -174,6 +177,9 @@ _ENV_KEYS = {
     "CANVAS_BASE_URL": "canvas_base_url",
     "CANVAS_TOKEN": "canvas_token",
     "GOOGLE_CLIENT_FILE": "google_client_file",
+    "GOOGLE_CLIENT_ID": "google_client_id",
+    "GOOGLE_CLIENT_SECRET": "google_client_secret",
+    "GOOGLE_REFRESH_TOKEN": "google_refresh_token",
     "ANTHROPIC_API_KEY": "anthropic_api_key",
 }
 

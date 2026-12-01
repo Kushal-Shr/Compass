@@ -16,8 +16,11 @@ planner:
   break_minutes: 10
   daily_cap_minutes: 360
 
+# "primary", a calendar's name as Google Calendar shows it, or its ID.
 calendars:
   - primary
+  - Calendar
+  - W2W Schedule
 
 # One model per agent (see docs/architecture.md, section 6).
 models:

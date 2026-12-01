@@ -1,14 +1,21 @@
 """Google Calendar connector against saved fixtures and a fake API client. No network."""
 
+import importlib.util
 import json
+import sys
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import pytest
+from google.auth.exceptions import RefreshError
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import InstalledAppFlow
+from googleapiclient import discovery
 
-from compass.config import Config
-from compass.connectors.gcal import SIGN_IN_HELP, GCalError, GCalSource, google_credentials
+from compass.config import Config, Secrets
+from compass.connectors.gcal import (REFRESH_HELP, SCOPES, SIGN_IN_HELP, GCalError, GCalSource,
+                                     RefreshLogin, google_credentials)
 from compass.engine.freetime import free_gaps, free_minutes
 
 FIXTURES = Path(__file__).parent / "fixtures" / "gcal"
@@ -44,9 +51,29 @@ class _Request:
 class FakeService:
     """Mimics `service.events().list(...).execute()` over a fixture of pages per calendar."""
 
-    def __init__(self, fixture: dict, error: Exception | None = None):
+    def __init__(self, fixture: dict, error: Exception | None = None,
+                 listed: list[list[dict]] | None = None):
         self.fixture, self.error = fixture, error
         self.calls: list[dict] = []
+        self.lookups = 0
+        # Pages of the calendar list. By default, each fixture calendar under its own ID.
+        self.listed = listed or [[{"id": c} for c in fixture.get("calendars", {})]]
+
+    def calendarList(self):
+        service = self
+
+        class CalendarList:
+            def list(self, pageToken=None):
+                service.lookups += 1
+                if service.error:
+                    return _Request(service.error)
+                index = int(pageToken or 0)
+                page = {"items": service.listed[index]}
+                if index + 1 < len(service.listed):
+                    page["nextPageToken"] = str(index + 1)
+                return _Request(page)
+
+        return CalendarList()
 
     def events(self):
         return self
@@ -155,7 +182,8 @@ def test_auth_errors_are_clear():
         class resp:
             status = 404
 
-    source = GCalSource(None, ["nope"], TZ, service=FakeService({}, error=Missing()))
+    source = GCalSource(None, ["nope@example.com"], TZ,
+                        service=FakeService({}, error=Missing()))
     with pytest.raises(GCalError, match="Calendar not found"):
         source.fetch(START, END)
 
@@ -192,3 +220,197 @@ def test_web_client_file_gives_desktop_help(tmp_path):
     junk.write_text("not json")
     with pytest.raises(GCalError, match="readable"):
         google_credentials(str(junk), tmp_path / "token.json", interactive=True)
+
+
+# --- calendars by name -----------------------------------------------------------------------
+
+LISTED = [
+    [{"id": "me@example.com", "summary": "Me", "primary": True},
+     {"id": "abc@import.example.com", "summary": "Calendar"},
+     {"id": "def@import.example.com", "summary": "Someone's Calendar Feed"}],
+    [{"id": "ghi@group.example.com", "summary": "feed-123", "summaryOverride": "Work Shifts"}],
+]
+
+
+def named(*calendars: str, listed=LISTED):
+    ids = ["primary", "abc@import.example.com", "ghi@group.example.com"]
+    service = FakeService({"calendars": {i: [{"items": []}] for i in ids}}, listed=listed)
+    return GCalSource(None, list(calendars), TZ, service=service), service
+
+
+def test_calendars_are_found_by_name_across_list_pages():
+    source, service = named("primary", "calendar", "Work Shifts")
+    source.fetch(START, END)
+    source.fetch(START, END)
+    asked = [call["calendarId"] for call in service.calls]
+    assert asked == ["primary", "abc@import.example.com", "ghi@group.example.com"] * 2
+    assert service.lookups == 2  # both pages, once
+
+
+def test_ids_need_no_lookup():
+    source, service = named("primary", "abc@import.example.com")
+    source.fetch(START, END)
+    assert service.lookups == 0
+
+
+@pytest.mark.parametrize("name", ["Nope", "feed-123", "Work"])
+def test_an_unknown_name_fails_the_source(name):
+    # "feed-123" was renamed to "Work Shifts", and part of a name doesn't count.
+    source, service = named("primary", name)
+    with pytest.raises(GCalError, match=f"Calendar not found: '{name}'"):
+        source.fetch(START, END)
+    assert service.calls == []
+
+
+def test_a_name_used_twice_fails():
+    source, _ = named("Calendar", listed=[[{"id": "a@x", "summary": "Calendar"},
+                                           {"id": "b@x", "summary": "calendar"}]])
+    with pytest.raises(GCalError, match="2 calendars are named 'Calendar'"):
+        source.fetch(START, END)
+
+
+def test_a_refused_calendar_list_is_explained():
+    class Denied(Exception):
+        resp = type("R", (), {"status": 403})()
+
+    source = GCalSource(None, ["Calendar"], TZ,
+                        service=FakeService({"calendars": {}}, error=Denied()))
+    with pytest.raises(GCalError, match="HTTP 403"):
+        source.fetch(START, END)
+
+
+# --- refresh token (GitHub Actions) ----------------------------------------------------------
+
+SECRETS = Secrets(google_client_id="fake-client-id",
+                  google_client_secret="fakefakefakefake",
+                  google_refresh_token="dummydummydummy")
+
+
+@pytest.fixture
+def no_browser(monkeypatch):
+    monkeypatch.setattr(InstalledAppFlow, "from_client_secrets_file",
+                        lambda *a, **k: pytest.fail("a browser sign-in was started"))
+
+
+@pytest.fixture
+def built_with(monkeypatch):
+    """Replaces the Google API client with a fake and records the credentials it was given."""
+    used = []
+
+    def build(*args, credentials, **kwargs):
+        used.append(credentials)
+        return FakeService({"calendars": {"cal1": [{"items": []}]}})
+
+    monkeypatch.setattr(discovery, "build", build)
+    return used
+
+
+def saved_token(tmp_path) -> Path:
+    path = tmp_path / "token.json"
+    path.write_text(json.dumps({
+        "token": "madeupaccess", "refresh_token": "madeuprefresh", "client_id": "file-client-id",
+        "client_secret": "madeupmadeup", "scopes": SCOPES, "expiry": "2999-01-01T00:00:00Z"}))
+    return path
+
+
+@pytest.mark.parametrize("with_token_file", [False, True])
+def test_the_three_values_sign_in_without_a_browser(tmp_path, monkeypatch, no_browser,
+                                                    built_with, with_token_file):
+    token = saved_token(tmp_path) if with_token_file else tmp_path / "token.json"
+    before = token.read_text() if with_token_file else None
+
+    def refresh(self, request):
+        self.token = "freshaccess"
+
+    monkeypatch.setattr(Credentials, "refresh", refresh)
+    GCalSource(None, ["cal1"], TZ, token_file=token,
+               login=RefreshLogin.from_secrets(SECRETS)).fetch(START, END)
+    (creds,) = built_with
+    assert (creds.client_id, creds.client_secret, creds.refresh_token, creds.token) == (
+        "fake-client-id", "fakefakefakefake", "dummydummydummy", "freshaccess")
+    assert list(creds.scopes) == SCOPES
+    assert (token.read_text() if token.exists() else None) == before  # no file read or written
+
+
+@pytest.mark.parametrize("secrets", [
+    Secrets(),
+    SECRETS.model_copy(update={"google_client_id": None}),
+    SECRETS.model_copy(update={"google_client_secret": None}),
+    SECRETS.model_copy(update={"google_refresh_token": None}),
+])
+def test_without_all_three_the_saved_token_is_used(tmp_path, no_browser, built_with, secrets):
+    login = RefreshLogin.from_secrets(secrets)
+    assert login is None
+    GCalSource(None, ["cal1"], TZ, token_file=saved_token(tmp_path), login=login).fetch(START, END)
+    assert built_with[0].refresh_token == "madeuprefresh"
+
+
+def test_a_rejected_refresh_token_is_explained_without_secrets(monkeypatch, no_browser):
+    def refresh(self, request):
+        raise RefreshError("invalid_grant: dummydummydummy")
+
+    monkeypatch.setattr(Credentials, "refresh", refresh)
+    source = GCalSource(None, ["cal1"], TZ, login=RefreshLogin.from_secrets(SECRETS))
+    with pytest.raises(GCalError) as err:
+        source.fetch(START, END)
+    assert str(err.value) == REFRESH_HELP and "dummy" not in str(err.value)
+
+
+def test_a_login_never_shows_its_secrets():
+    shown = repr(RefreshLogin.from_secrets(SECRETS))
+    assert "fakefakefakefake" not in shown and "dummydummydummy" not in shown
+
+
+def test_fresh_signs_in_again_even_with_a_good_token(tmp_path, monkeypatch):
+    client = tmp_path / "client_secret_desktop.json"
+    client.write_text(json.dumps({"installed": {"client_id": "x"}}))
+    token = saved_token(tmp_path)
+    new = Credentials(token="newaccess", refresh_token="newrefresh")
+
+    class Flow:
+        def run_local_server(self, **kwargs):
+            return new
+
+    monkeypatch.setattr(InstalledAppFlow, "from_client_secrets_file", lambda *a, **k: Flow())
+    assert google_credentials(str(client), token, interactive=True, fresh=True) is new
+    assert "newrefresh" in token.read_text()
+
+
+# --- scripts/google_auth.py ------------------------------------------------------------------
+
+@pytest.fixture
+def auth_script(monkeypatch):
+    path = Path(__file__).resolve().parent.parent / "scripts" / "google_auth.py"
+    spec = importlib.util.spec_from_file_location("google_auth_script", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "load_env", lambda: Secrets(google_client_file="client.json"))
+    return module
+
+
+def test_the_script_wont_print_secrets_into_a_file_or_pipe(auth_script, monkeypatch, capsys):
+    monkeypatch.setattr(auth_script, "google_credentials",
+                        lambda *a, **k: pytest.fail("signed in anyway"))
+    assert auth_script.main([]) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and "terminal" in err
+
+
+def test_the_script_prints_the_three_values_with_a_warning(auth_script, monkeypatch, capsys):
+    asked = {}
+
+    def sign_in(client_file, **kwargs):
+        asked.update(kwargs, client_file=client_file)
+        return Credentials(token="a", refresh_token="dummydummydummy",
+                           client_id="fake-client-id", client_secret="fakefakefakefake")
+
+    monkeypatch.setattr(auth_script, "google_credentials", sign_in)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    assert auth_script.main(["--no-browser"]) == 0
+    out = capsys.readouterr().out
+    assert asked == {"client_file": "client.json", "interactive": True, "open_browser": False,
+                     "fresh": True}
+    assert out.index("SECRET") < out.index("fake-client-id")
+    for line in ("GOOGLE_CLIENT_ID\nfake-client-id", "GOOGLE_CLIENT_SECRET\nfakefakefakefake",
+                 "GOOGLE_REFRESH_TOKEN\ndummydummydummy"):
+        assert line in out

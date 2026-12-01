@@ -241,6 +241,7 @@ def test_a_saved_list_reads_back_and_a_later_one_replaces_it(tmp_path):
 def test_a_database_from_before_this_step_gains_the_table(tmp_path):
     path = str(tmp_path / "old.db")
     store = Store(path)
-    store.db.executescript("DROP TABLE internship_lists; PRAGMA user_version = 9;")
+    store.db.executescript(
+        "DROP TABLE internship_lists; DROP TABLE job_finds; PRAGMA user_version = 9;")
     store.db.close()
     assert Store(path).get_internships(NOW.date()) is None

@@ -22,16 +22,17 @@ Eligibility (citizenship, sponsorship, degree) never filters: those are flags to
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import datetime, time, timedelta
-from typing import Literal
+from datetime import date, datetime, time, timedelta
+from typing import Literal, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
 from ..config import Profile
-from ..models import Job
+from ..models import Internships, Job, JobFind
 
 DEFAULT_HOURS = 48
 Reason = Literal["location", "unknown location", "season", "age"]
@@ -280,9 +281,13 @@ def _same_places(a: Job, b: Job) -> bool:
     return covered(first, second) and covered(second, first)
 
 
+_SPEAKS = {"github": 1, "chat": 2}  # company boards are 0
+
+
 def _merge(group: list[Job]) -> Job:
-    # A company's own board has the best link and an exact time, so it speaks for the group.
-    group = sorted(group, key=lambda j: (j.source == "github", j.posted_at is None,
+    # A company's own board has the best link and an exact time, so it speaks for the group. A
+    # chat's typed copy speaks only when no other source has the job.
+    group = sorted(group, key=lambda j: (_SPEAKS.get(j.source, 0), j.posted_at is None,
                                          j.posted_at.timestamp() if j.posted_at else 0, j.id))
     base = group[0]
     location = next((j.location for j in group if location_of(j) == "us"), base.location)
@@ -296,6 +301,7 @@ def _merge(group: list[Job]) -> Job:
         "first_seen": min((j.first_seen for j in group if j.first_seen), default=None),
         "flags": sorted({f for j in group for f in j.flags}),
         "sources": sorted({s for j in group for s in (j.sources or [j.source])}),
+        "ids": sorted({i for j in group for i in (j.ids or [j.id])}),
         "score": judged.score, "screen": judged.screen, "reason": judged.reason,
     })
 
@@ -356,6 +362,76 @@ def without_name_variants(jobs: Sequence[Job]) -> list[Job]:
     return [job for job, _, _ in kept]
 
 
+# --- chat finds -----------------------------------------------------------------------------
+
+FIND_LIMITS = {"company": 100, "title": 200, "location": 200, "url": 600}  # characters
+_NEVER_FROM = ("linkedin.com", "indeed.com")  # Compass reads neither site
+
+
+def _check_url(url: str) -> None:
+    if any(c.isspace() or not c.isprintable() for c in url):
+        raise ValueError("url must not contain spaces or control characters")
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").rstrip(".")
+        parts.port  # noqa: B018 - raises on a port that isn't a number
+    except ValueError:
+        raise ValueError("url is not a valid web address") from None
+    if parts.scheme != "https" or "." not in host:
+        raise ValueError("url must be a full https:// link to the posting")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("url must not contain a user name or password")
+    if any(host == site or host.endswith(f".{site}") for site in _NEVER_FROM):
+        raise ValueError("LinkedIn and Indeed links aren't accepted")
+
+
+def check_find(company: str, title: str, location: str, url: str, posted_date: str,
+               now: datetime, hours: int = DEFAULT_HOURS) -> JobFind:
+    """A listing a chat wants to log, checked. `now` is local. Raises ValueError saying what's
+    wrong, without repeating what was sent."""
+    fields = {"company": company, "title": title, "location": location, "url": url.strip()}
+    for name, value in fields.items():
+        if len(value) > FIND_LIMITS[name]:
+            raise ValueError(f"{name} is longer than {FIND_LIMITS[name]} characters")
+        if name != "url":  # one line of printable text
+            fields[name] = _squash("".join(c if c.isprintable() else " " for c in value))
+        if not fields[name]:
+            raise ValueError(f"{name} is missing" + (' (use "Remote" for a remote role)'
+                                                     if name == "location" else ""))
+    _check_url(fields["url"])
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d", posted_date.strip()):
+        raise ValueError("posted_date must be the date the posting shows, as YYYY-MM-DD. "
+                         "If it shows none, don't log it")
+    try:
+        day = date.fromisoformat(posted_date.strip())
+    except ValueError:
+        raise ValueError("posted_date is not a real date") from None
+    if day > now.date():
+        raise ValueError("posted_date is in the future")
+    posted = datetime.combine(day, time(0), tzinfo=now.tzinfo)
+    found = JobFind(**fields, posted_at=posted)
+    if not _recent(find_to_job(found), now, hours):
+        raise ValueError(f"too old: only postings from the last {hours} hours are logged")
+    return found
+
+
+def find_to_job(find: JobFind) -> Job:
+    """The listing for a chat find. The same company, title and link give the same ID."""
+    digest = hashlib.sha256(
+        "\n".join((find.company, find.title, find.url)).encode()).hexdigest()[:16]
+    return Job(id=f"job:chat:{digest}", source="chat", company=find.company, title=find.title,
+               location=find.location, remote=bool(_REMOTE.search(find.location)), url=find.url,
+               posted_at=find.posted_at, first_seen=find.found_at)
+
+
+def already_listed(job: Job, others: Sequence[Job]) -> bool:
+    """True if `job` is, or merges with, any of `others`."""
+    if any(other.id == job.id for other in others):
+        return True
+    return any(job.id in merged.ids and len(merged.ids) > 1
+               for merged in dedupe([*others, job]))
+
+
 # --- filtering ------------------------------------------------------------------------------
 
 def _age(job: Job, now: datetime) -> timedelta | None:
@@ -412,3 +488,43 @@ def group_by_age(jobs: Sequence[Job], now: datetime) -> dict[str, list[Job]]:
         else:
             groups.setdefault("older", []).append(job)
     return groups
+
+
+# --- source stats ---------------------------------------------------------------------------
+
+class SourceCount(NamedTuple):
+    source: str
+    found: int        # jobs this source had
+    only: int         # of those, ones no other source had
+    listed: int       # of those found, ones that reached a daily list
+    only_listed: int  # of those listed, ones no other source had
+
+
+class SourceStats(NamedTuple):
+    sources: list[SourceCount]  # most jobs first
+    jobs: int                   # after merging duplicates
+    listed: int                 # of those, on a daily list
+    undated: int                # left out: no posting date, so in no window
+
+
+def source_stats(jobs: Sequence[Job], lists: Sequence[Internships], now: datetime,
+                 days: int) -> SourceStats:
+    """What each source added among jobs posted in the last `days` days.
+
+    A job found by several sources counts for each, and is "only" for none. `lists` are the
+    saved daily lists: a job is on one if any listing merged into it was picked.
+    """
+    picked = {i for found in lists for pick in found.picks for i in (pick.ids or [pick.id])}
+    merged = dedupe(jobs)
+    recent = [j for j in merged
+              if j.posted_at is not None and _recent(j, now, days * 24)]
+    on_list = [not picked.isdisjoint(j.ids) for j in recent]
+    counts: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])
+    for job, listed in zip(recent, on_list):
+        only = len(job.sources) == 1
+        for source in job.sources:
+            for column, counted in enumerate((True, only, listed, only and listed)):
+                counts[source][column] += counted
+    rows = sorted((SourceCount(source, *c) for source, c in counts.items()),
+                  key=lambda r: (-r.found, r.source))
+    return SourceStats(rows, len(recent), sum(on_list), sum(j.posted_at is None for j in merged))

@@ -112,7 +112,7 @@ One result type for every source keeps the orchestrator's loop the same: fetch i
 3. **Estimate.** Automatic estimates for tasks without an override.
 4. **Plan.** `rank` → `free_gaps` → `plan_day` → `save_plan`.
 5. **Warnings** for the next 14 days.
-6. **Jobs** (phase 2+): upsert, `dedupe` → `filter_jobs` → scout (only unscored jobs) → `select_daily` → save the day's list. The job sources are fetched while step 1 runs, and a failure here never stops the brief.
+6. **Jobs** (phase 2+): upsert (chat finds from `job_finds` are merged in as source `chat`), `dedupe` → `filter_jobs` → scout (only unscored jobs) → `select_daily` → save the day's list. The job sources are fetched while step 1 runs, and a failure here never stops the brief.
 7. **Write.** `BriefData` is built by `views.py`. The writer agent writes the brief, and code checks it. Any failure falls back to `render_template`.
 8. **Save** `briefs/YYYY-MM-DD.md`, log one `runs` row, then (later phases) `compass check` and `compass deliver`.
 
@@ -136,7 +136,7 @@ Each one is a function in `orchestrator.py` wrapped the same way: start time, tr
 | `jobs`, `job_boards` | 2.4, 2.6 | pipeline | derived |
 | `internship_lists` | 2.10 | pipeline | derived: each day's picks as shown |
 | `estimate_overrides` | D5 | **user** | append-only, UUID, latest wins |
-| `job_sources`, `api_usage` | 4.1, 4.2 | pipeline | derived |
+| `api_usage` | 4.2 | pipeline | derived |
 | `job_finds` | 4.3 (D8) | **user** | append-only, UUID, logged from a chat |
 | `application_events` | 4.8 (D5) | **user** | append-only, UUID. The current status is the latest row |
 | `emails` | 5.2 | pipeline | derived, snippets only |
@@ -232,5 +232,5 @@ These aren't in `plan/README.md` yet. Each one says which step it lands in.
 - **D4. `views.py` is the shared read layer** for the brief, the MCP tools and the dashboard. *Lands in 2.2, and 2.10 reuses it.*
 - **D5. User data is append-only rows with UUIDs**: `progress`, `estimate_overrides`, `application_events`, `habit_log`. `compass sync` carries all of them, not just `progress`. *Lands in 1.4 (overrides), 3.3 (sync), and 4.8 (applications).*
 - **D6. The write gate comes earlier**, at the first outside write (4.6, the Overleaf push), not 7.1. That way 4.6 and 5.7 don't build their own `write`/`enabled` flags only to replace them later.
-- **D7. The MCP write rule** becomes "only `log_*` tools write, and only to append-only user tables". 9.3 adds `log_habit`, which contradicts "`log_progress` is the only tool that writes". Since step 3.7, a log is also followed by an automatic `compass sync` (to the private state repo), so it reaches the scheduled run.
+- **D7. The MCP write rule** becomes "only `log_*` tools write, and only to append-only user tables". 9.3 adds `log_habit`, which contradicts "`log_progress` is the only tool that writes". Since step 3.7, a log is also followed by an automatic `compass sync` (to the private state repo), so it reaches the scheduled run. `log_job` (4.3) does the same.
 - **D8. Heavy tasks you start yourself run in Claude chat** on the Pro plan, not through the API: the internship web search (4.3) and browser help with applications (4.10). Chats reach Compass only through MCP tools, so code still validates what they log. Unattended runs keep using `agents/llm.py`. Compass never submits an application: you do. *Lands in 4.3 and 4.10.*

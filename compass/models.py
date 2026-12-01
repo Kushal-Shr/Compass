@@ -72,6 +72,19 @@ class Job(BaseModel):
     reason: str = ""                    # why it was dropped, or why it got its score
     flags: list[str] = []    # "citizenship", "no_sponsorship", "advanced_degree": shown, never hidden
     sources: list[str] = []  # every source of a merged listing; set by dedupe, not stored
+    ids: list[str] = []      # every listing merged into this one; set by dedupe, not stored
+
+
+class JobFind(BaseModel):
+    """A listing logged from a chat hunt: a user row, kept as it was logged."""
+
+    id: str = ""  # a UUID, set by the store
+    company: str
+    title: str
+    location: str
+    url: str
+    posted_at: datetime  # local midnight of the date the page shows
+    found_at: datetime | None = None  # set by the store
 
 
 class Internships(BaseModel):

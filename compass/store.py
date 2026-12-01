@@ -7,7 +7,9 @@ from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 
-from .models import Block, Change, DayPlan, Event, Internships, Job, JobBoard, Task
+from .models import (
+    Block, Change, DayPlan, Event, Internships, Job, JobBoard, JobFind, Task,
+)
 
 # Version 0. Never edit: later changes go in MIGRATIONS.
 SCHEMA = """
@@ -94,13 +96,20 @@ MIGRATIONS = [
     "ALTER TABLE jobs ADD COLUMN screen TEXT NOT NULL DEFAULT '';",
     # 10 (step 2.10): each day's internship list as it was shown, merged flags and all.
     "CREATE TABLE internship_lists (date TEXT PRIMARY KEY, data TEXT NOT NULL);",
+    # 11 (step 4.3, D5): listings logged from a chat hunt, as append-only user rows.
+    """
+    CREATE TABLE job_finds (
+      id TEXT PRIMARY KEY, company TEXT NOT NULL, title TEXT NOT NULL, location TEXT NOT NULL,
+      url TEXT NOT NULL, posted_at TEXT NOT NULL, found_at TEXT NOT NULL
+    );
+    """,
 ]
 
 PROGRESS_MINUTES = (1, 600)  # one entry: at least a minute, at most ten hours
 
 # Tables of things the user typed (D5): append-only rows with a UUID `id`. Sync only ever adds to
 # them. Every other table is derived and can be replaced. A new user table must be listed here.
-USER_TABLES = ("progress", "estimate_overrides")
+USER_TABLES = ("progress", "estimate_overrides", "job_finds")
 
 # Task fields compared for change detection.
 TRACKED = ("title", "due", "points", "submitted")
@@ -456,6 +465,30 @@ class Store:
         row = self.db.execute(
             "SELECT data FROM internship_lists WHERE date=?", (day.isoformat(),)).fetchone()
         return Internships.model_validate_json(row["data"]) if row else None
+
+    def get_internship_lists(self, since: date) -> dict[date, Internships]:
+        """The saved daily lists dated `since` or later, oldest first."""
+        rows = self.db.execute(
+            "SELECT date, data FROM internship_lists WHERE date >= ? ORDER BY date",
+            (since.isoformat(),))
+        return {date.fromisoformat(r["date"]): Internships.model_validate_json(r["data"])
+                for r in rows}
+
+    def add_job_find(self, find: JobFind, now: datetime) -> None:
+        """Append a listing logged from a chat, under a new ID, found at `now`."""
+        with self.db:
+            self.db.execute(
+                "INSERT INTO job_finds (id, company, title, location, url, posted_at, found_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (str(uuid.uuid4()), find.company, find.title, find.location, find.url,
+                 _iso(find.posted_at), _iso(now)))
+
+    def get_job_finds(self) -> list[JobFind]:
+        """Every chat find, oldest first."""
+        rows = self.db.execute("SELECT * FROM job_finds ORDER BY found_at, rowid")
+        return [JobFind(id=r["id"], company=r["company"], title=r["title"],
+                        location=r["location"], url=r["url"], posted_at=_dt(r["posted_at"]),
+                        found_at=_dt(r["found_at"])) for r in rows]
 
     def add_job_boards(self, boards: list[JobBoard], now: datetime) -> int:
         """Add boards that aren't known yet. Known ones are left as they are. Returns how many."""

@@ -29,11 +29,11 @@ from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
 from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
 from .demo import DEMO_TODAY
-from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection
+from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection, source_stats
 from .models import Job
 from .orchestrator import (
     BriefCheck, JobSearch, SourceFailed, build_sources, check_brief, fetch_jobs, find_internships,
-    morning, refresh, scout_listings,
+    merge_job_finds, morning, refresh, scout_listings,
 )
 from .outputs.brief import FLAG_TEXT, day_label
 from .store import Store
@@ -412,6 +412,7 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
         print("profile.yaml not found. Copy profile.example.yaml to profile.yaml and fill it in.",
               file=sys.stderr)
         return 1
+    merge_job_finds(store)
     saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
     if not saved:
         print("No listings saved yet. Run `compass jobs-check` first.", file=sys.stderr)
@@ -431,6 +432,48 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
         print(f"\n## {label[0].upper() + label[1:]} ({len(group)})")
         for job in group:
             _print_job(job, config)
+    return 0
+
+
+def _days(text: str) -> int:
+    if not text.isdecimal() or not 1 <= int(text) <= 365:
+        raise argparse.ArgumentTypeError(f"days is a number from 1 to 365, not {text!r}")
+    return int(text)
+
+
+def _cmd_jobs_stats(args: argparse.Namespace) -> int:
+    """What each source added, from the saved listings and daily lists. Fetches nothing."""
+    config = load_config()
+    if args.demo:
+        now, store = DEMO_TODAY, _demo_store(config)
+    else:
+        now, store = datetime.now(config.tz), Store(DB_PATH)
+    merge_job_finds(store)
+    saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    if not saved:
+        print("No listings saved yet. Run `compass jobs-check` first.", file=sys.stderr)
+        return 1
+    local = now.astimezone(config.tz)
+    since = local.date() - timedelta(days=args.days)
+    lists = store.get_internship_lists(since)
+    found = source_stats(saved, list(lists.values()), local, args.days)
+
+    span = "day" if args.days == 1 else f"{args.days} days"
+    print(f"Jobs posted in the last {span}: {found.jobs} after merging duplicates.")
+    if lists:
+        print(f"Daily lists saved since {day_label(since)}: {len(lists)}, holding "
+              f"{found.listed} of these jobs.")
+    else:
+        print(f"No daily list saved since {day_label(since)}, so the list columns are empty.")
+    if found.undated:
+        print(f"Not counted: {found.undated} saved jobs with no posting date.")
+    if found.sources:
+        print(f"\n{'':<12}{'All jobs':^18}{'On a daily list':^22}".rstrip())
+        print(f"{'Source':<12}{'Found':>7}{'Only here':>11}{'Found':>10}{'Only here':>12}")
+        for row in found.sources:
+            print(f"{row.source:<12}{row.found:>7}{row.only:>11}{row.listed:>10}"
+                  f"{row.only_listed:>12}")
+        print("\nA job two sources had counts for both, and is \"only here\" for neither.")
     return 0
 
 
@@ -511,14 +554,26 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
         # Fake data in memory, planned at DEMO_TODAY, so there's a plan to serve.
         store, clock = Store(":memory:"), lambda: DEMO_TODAY
         refresh([DemoSource()], store, config, DEMO_TODAY)
+        fetch_jobs(demo_github_source(), demo_ats_source, store, config, DEMO_TODAY)
     else:
         # Reads what `compass brief` saved. No sources, so .env is never loaded here.
         store, clock = Store(DB_PATH), lambda: datetime.now(config.tz)
         _pull_if_stale(store, config, clock())
         if config.sync.repo:
             share = lambda: _share(config)  # noqa: E731
-    build_server(store, config, clock, share).run()
+    build_server(store, config, clock, share, _hunt_profile(args.demo)).run()
     return 0
+
+
+def _hunt_profile(demo: bool) -> Profile | None:
+    """For the internship hunt tool. Without one, the other tools still work."""
+    try:
+        return load_profile(DEMO_PROFILE if demo else "profile.yaml")
+    except FileNotFoundError:
+        print("No profile.yaml, so the internship hunt tool is off.", file=sys.stderr)
+    except (ValidationError, yaml.YAMLError):  # the error text would quote the profile
+        print("profile.yaml is invalid, so the internship hunt tool is off.", file=sys.stderr)
+    return None
 
 
 def _share(config: Config) -> bool:
@@ -711,6 +766,9 @@ def build_parser() -> argparse.ArgumentParser:
                       help="have Claude score new listings against your profile, and show the best")
     jobs.add_argument("--all", action="store_true",
                       help="with --scored: also list low scores and dropped listings")
+    stats = add("jobs-stats", "compare what each internship source adds", _cmd_jobs_stats)
+    stats.add_argument("--days", type=_days, default=14,
+                       help="count jobs posted in this many days (default 14)")
     auth = sub.add_parser("auth", help="sign in to an account once")
     auth.add_argument("service", choices=["google"])
     auth.add_argument("--no-browser", action="store_true",

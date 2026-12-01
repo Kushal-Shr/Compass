@@ -500,6 +500,12 @@ class Store:
             (*agents, _iso(since))).fetchone()
         return float(row[0])
 
+    def last_run_status(self, workflow: str) -> str | None:
+        row = self.db.execute(
+            "SELECT status FROM runs WHERE workflow=? ORDER BY started DESC, rowid DESC LIMIT 1",
+            (workflow,)).fetchone()
+        return row["status"] if row else None
+
     def log_run(self, workflow: str, started: datetime, finished: datetime, status: str,
                 errors: str = "") -> None:
         self.db.execute("INSERT INTO runs VALUES (?,?,?,?,?)",

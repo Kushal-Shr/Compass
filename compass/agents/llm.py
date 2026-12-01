@@ -168,6 +168,12 @@ class LLM:
             raise LLMError(f"Claude API error (HTTP {exc.status_code}).") from None
         except anthropic.APIConnectionError:
             raise LLMError("Couldn't reach the Claude API (network).") from None
+        except TypeError as exc:
+            # With no key or sign-in at all, the SDK raises this before sending anything.
+            if "authentication method" not in str(exc):
+                raise
+            raise LLMError("No Claude sign-in found. Run `ant auth login`, or set "
+                           "ANTHROPIC_API_KEY.") from None
 
     def call(self, agent: str, system: str, prompt: str, schema: type[T] | None = None,
              cache_system: bool = True, max_tokens: int = DEFAULT_MAX_TOKENS,

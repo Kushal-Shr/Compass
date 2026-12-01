@@ -14,6 +14,10 @@ Step 4 is one transaction on the local database, not a file swap, so the MCP ser
 connection stays valid and a log written during a sync isn't lost. If there's no `state` branch
 yet, a full sync creates it from the local database.
 
+The scheduled run (`compass state restore` and `compass state save`) starts from the shared
+database and uploads its own back, with the day's brief and the run's log. Its derived data wins.
+User rows the laptop added meanwhile are merged in first, also after a rejected push.
+
 Git only runs inside temporary folders, so the Compass checkout is never touched.
 """
 
@@ -21,10 +25,12 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
 import tempfile
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 from pydantic import BaseModel
 
@@ -40,6 +46,9 @@ _SSH_URL = re.compile(r"^(?:ssh://)?git@([^:/]+)[:/](.+)$")
 # What git says when a server wants a sign-in before showing a repo, or says it isn't there.
 _NEEDS_LOGIN = re.compile(r"could not read Username|Authentication failed|terminal prompts "
                           r"disabled|[Rr]epository (?:'[^']*' )?not found|error: 40[134]")
+
+
+T = TypeVar("T")
 
 
 class SyncError(Exception):
@@ -107,19 +116,43 @@ def _has_state(repo: str, scratch: Path, timeout: float) -> bool:
                          timeout, "reach the sync repo").strip())
 
 
-def _commit_and_push(work: Path, repo: str, message: str, timeout: float) -> None:
+def _commit_and_push(work: Path, repo: str, message: str, timeout: float,
+                     paths: tuple[str, ...] = (DB_NAME,)) -> None:
     _require_private(repo, work.parent, timeout)
-    _checked(["add", "--force", DB_NAME], work, timeout, "stage the database")
-    _checked([*_AUTHOR, "commit", "--quiet", "-m", message], work, timeout, "commit the database")
+    _checked(["add", "--force", "--", *paths], work, timeout, "stage the files")
+    if _git(["diff", "--cached", "--quiet"], work, timeout).returncode == 0:
+        return  # nothing changed
+    _checked([*_AUTHOR, "commit", "--quiet", "-m", message], work, timeout, "commit the files")
     _checked(["push", "--quiet", "origin", f"HEAD:refs/heads/{BRANCH}"], work, timeout,
              "push the database", _Rejected)
 
 
-def _create(repo: str, local: Path, scratch: Path, timeout: float) -> SyncResult:
+def _new_branch(repo: str, scratch: Path, timeout: float) -> Path:
     work = scratch / "work"
     work.mkdir()
     _checked(["init", "--quiet"], work, timeout, "prepare the state branch")
     _checked(["remote", "add", "origin", repo], work, timeout, "prepare the state branch")
+    return work
+
+
+def _download(repo: str, scratch: Path, timeout: float) -> Path:
+    """Clone the state branch. Returns its folder, with a usable database on the current schema."""
+    work = scratch / "work"
+    _checked(["clone", "--quiet", "--depth", "1", "--single-branch", "--branch", BRANCH, repo,
+              str(work)], scratch, timeout, "download the shared database")
+    shared = str(work / DB_NAME)
+    version = Store.version_of(shared)
+    if version is None:
+        raise SyncError(f"The {BRANCH} branch has no usable {DB_NAME}. Nothing was changed.")
+    if version > len(MIGRATIONS):
+        raise SyncError("The shared database comes from a newer Compass. Update this copy "
+                        "(git pull), then sync again. Nothing was changed.")
+    Store(shared).close()  # brings an old schema up to date
+    return work
+
+
+def _create(repo: str, local: Path, scratch: Path, timeout: float) -> SyncResult:
+    work = _new_branch(repo, scratch, timeout)
     with Store(str(local)) as store:
         store.backup_to(str(work / DB_NAME))
     _commit_and_push(work, repo, "Start from the laptop's database", timeout)
@@ -131,16 +164,8 @@ def _attempt(repo: str, local: Path, push: bool, scratch: Path, timeout: float) 
         if push and local.exists():
             return _create(repo, local, scratch, timeout)
         return SyncResult(outcome="no_state")
-    work = scratch / "work"
-    _checked(["clone", "--quiet", "--depth", "1", "--single-branch", "--branch", BRANCH, repo,
-              str(work)], scratch, timeout, "download the shared database")
+    work = _download(repo, scratch, timeout)
     shared = work / DB_NAME
-    version = Store.version_of(str(shared))
-    if version is None:
-        raise SyncError(f"The {BRANCH} branch has no usable {DB_NAME}. Nothing was changed.")
-    if version > len(MIGRATIONS):
-        raise SyncError("The shared database comes from a newer Compass. Update this copy "
-                        "(git pull), then sync again. Nothing was changed.")
     with Store(str(local)) as mine:  # opening it also brings an old schema up to date
         with Store(str(shared)) as theirs:
             new = theirs.add_user_rows(str(local))
@@ -156,11 +181,60 @@ def sync(repo: str, local: str | Path = DB_NAME, push: bool = True,
          timeout: float = TIMEOUT) -> SyncResult:
     """Bring the local and shared databases together. With `push=False`, only pull."""
     local = Path(local).resolve()
+    return _twice(lambda scratch: _attempt(repo, local, push, scratch, timeout))
+
+
+def _twice(attempt: Callable[[Path], T]) -> T:
+    """Run `attempt` in a fresh temporary folder, and once more if its push is rejected."""
     for last in (False, True):
         with tempfile.TemporaryDirectory(prefix="compass-sync-") as scratch:
             try:
-                return _attempt(repo, local, push, Path(scratch), timeout)
+                return attempt(Path(scratch))
             except _Rejected:
                 if last:
                     raise
     raise AssertionError("unreachable")
+
+
+def restore(repo: str, local: str | Path = DB_NAME, timeout: float = TIMEOUT) -> bool:
+    """For the scheduled run: bring the shared database here. False if there's none yet."""
+    local = Path(local).resolve()
+    with tempfile.TemporaryDirectory(prefix="compass-sync-") as folder:
+        scratch = Path(folder)
+        if not _has_state(repo, scratch, timeout):
+            return False
+        work = _download(repo, scratch, timeout)
+        with Store(str(local)) as mine:
+            mine.adopt(str(work / DB_NAME))
+    return True
+
+
+def save(repo: str, local: str | Path, files: Mapping[str, Path], with_db: bool,
+         timeout: float = TIMEOUT) -> bool:
+    """For the scheduled run: upload `files` (path on the branch: local file) and, `with_db`, the
+    local database. False if there's no state branch and no database to start one with."""
+    local = Path(local).resolve()
+
+    def attempt(scratch: Path) -> bool:
+        exists = _has_state(repo, scratch, timeout)
+        if not exists and not with_db:
+            return False
+        work = _download(repo, scratch, timeout) if exists else _new_branch(repo, scratch, timeout)
+        paths = list(files)
+        if with_db:
+            shared = work / DB_NAME
+            with Store(str(local)) as mine:
+                if exists:
+                    mine.add_user_rows(str(shared))
+                    shared.unlink()
+                mine.backup_to(str(shared))
+            paths.append(DB_NAME)
+        for name, source in files.items():
+            target = work / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, target)
+        if paths:
+            _commit_and_push(work, repo, "Morning run", timeout, tuple(paths))
+        return True
+
+    return _twice(attempt)

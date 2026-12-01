@@ -1,0 +1,64 @@
+name: morning
+
+on:
+  schedule:
+    # Cron times are UTC. 12:15 is 6:15 US Central in winter (CST). From the second Sunday in
+    # March (CDT) it becomes 7:15, so change this to "15 11 * * 1-5" until early November.
+    - cron: "15 12 * * 1-5"
+  workflow_dispatch:
+
+# The repo is public, so these logs are too. Never print or upload anything personal here:
+# the database, the brief and compass's output go only to the private repo in config.yaml
+# (sync.repo). Add no artifact uploads, and no pull_request trigger, since steps hold secrets.
+permissions:
+  contents: read
+
+concurrency:
+  group: morning
+  cancel-in-progress: false
+
+jobs:
+  brief:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e .
+      - name: Let git sign in to the state repo
+        # Stores the command, not the token: the token is read from a step's STATE_TOKEN.
+        run: |
+          # Single quotes on purpose: git expands the variable when it asks for a password.
+          # shellcheck disable=SC2016
+          git config --global credential.helper '!f() { echo username=x-access-token; echo "password=$STATE_TOKEN"; }; f'
+      - name: Restore the database
+        id: restore
+        env:
+          STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
+        run: compass state restore
+      - name: Write the internship profile
+        env:
+          PROFILE_YAML: ${{ secrets.PROFILE_YAML }}
+        run: |
+          if [ -n "$PROFILE_YAML" ]; then printf '%s\n' "$PROFILE_YAML" > profile.yaml; fi
+      - name: Write the brief
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CANVAS_BASE_URL: ${{ secrets.CANVAS_BASE_URL }}
+          CANVAS_TOKEN: ${{ secrets.CANVAS_TOKEN }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+          GOOGLE_REFRESH_TOKEN: ${{ secrets.GOOGLE_REFRESH_TOKEN }}
+        run: compass brief > "$RUNNER_TEMP/run.log" 2>&1
+      - name: Save to the state repo
+        # Also after a failed brief, so its log can be read. Fails if no brief was written.
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        env:
+          STATE_TOKEN: ${{ secrets.STATE_TOKEN }}
+        run: compass state save --log "$RUNNER_TEMP/run.log"

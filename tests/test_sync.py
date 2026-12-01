@@ -1,10 +1,11 @@
 """`compass sync` against bare git repos in temporary folders. No network."""
 
 import subprocess
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from compass import cli, sync as syncing
@@ -12,7 +13,7 @@ from compass.config import Config, load_config
 from compass.demo import DEMO_TODAY
 from compass.models import Block, DayPlan, Task
 from compass.store import MIGRATIONS, USER_TABLES, Store
-from compass.sync import SyncError, sync
+from compass.sync import SyncError, restore, save, sync
 
 REPO = Path(__file__).resolve().parent.parent
 CONFIG = load_config(REPO / "config.yaml")
@@ -441,3 +442,156 @@ def test_a_failed_startup_pull_only_logs(capsys):
     out, err = capsys.readouterr()
     assert out == ""  # stdout belongs to the protocol
     assert "Sync skipped: network disabled in tests" in err
+
+
+# --- the scheduled run -----------------------------------------------------------------------
+
+def files_for(tmp_path: Path, **texts) -> dict[str, Path]:
+    out = {}
+    for name, text in texts.items():
+        path = tmp_path / f"{name}.txt"
+        path.write_text(text)
+        out[{"brief": "briefs/2026-11-30.md", "log": "logs/last-run.log"}[name]] = path
+    return out
+
+
+def runner_db(remote: str, tmp_path: Path) -> Path:
+    path = tmp_path / "runner.db"
+    assert restore(remote, path)
+    return path
+
+
+def test_restore_with_no_state_starts_fresh(remote, tmp_path):
+    path = tmp_path / "runner.db"
+    assert restore(remote, path) is False
+    assert not path.exists()
+
+
+def test_a_run_restores_works_and_saves(remote, laptop, tmp_path):
+    sync(remote, laptop)
+    db = runner_db(remote, tmp_path)
+    assert titles(db) == ["Essay"]
+    with Store(str(db)) as store:
+        store.upsert_task(essay("New lab", "demo:2"), NOW)
+        store.save_plan(plan("Cloud plan"))
+    assert save(remote, db, files_for(tmp_path, brief="# brief", log="ran"), with_db=True)
+    folder = shared(remote, tmp_path)
+    assert (folder / "briefs" / "2026-11-30.md").read_text() == "# brief"
+    assert (folder / "logs" / "last-run.log").read_text() == "ran"
+    assert titles(folder / "compass.db") == ["Essay", "New lab"]
+    sync(remote, laptop)
+    assert titles(laptop) == ["Essay", "New lab"]
+    with Store(laptop) as store:
+        assert [b.title for b in store.get_plan(NOW.date()).blocks] == ["Cloud plan"]
+
+
+def test_a_laptop_sync_keeps_the_briefs(remote, laptop, tmp_path):
+    sync(remote, laptop)
+    save(remote, runner_db(remote, tmp_path), files_for(tmp_path, brief="# kept"), with_db=True)
+    with Store(laptop) as store:
+        store.add_progress("demo:1", 30, "", "cli", NOW)
+    assert sync(remote, laptop).outcome == "pushed"
+    assert (shared(remote, tmp_path) / "briefs" / "2026-11-30.md").read_text() == "# kept"
+
+
+@pytest.mark.parametrize("when", ["during the run", "just before the push"])
+def test_time_logged_on_the_laptop_meanwhile_is_kept(remote, laptop, tmp_path, monkeypatch, when):
+    sync(remote, laptop)
+    db = runner_db(remote, tmp_path)
+    with Store(str(db)) as store:
+        store.save_plan(plan("Cloud plan"))
+    if when == "during the run":
+        cloud_run(remote, tmp_path, lambda s: s.add_progress("demo:1", 1, "cloud", "cli", NOW))
+    else:
+        beaten_to_it(monkeypatch, remote, tmp_path, times=1)
+    save(remote, db, {}, with_db=True)
+    found = shared(remote, tmp_path) / "compass.db"
+    assert progress(found) == [("demo:1", 1, "cloud")]
+    with Store(str(found)) as store:
+        assert store.get_plan(NOW.date()).blocks[0].title == "Cloud plan"
+
+
+def test_a_failed_run_uploads_only_its_log(remote, laptop, tmp_path):
+    sync(remote, laptop)
+    db = runner_db(remote, tmp_path)
+    with Store(str(db)) as store:
+        store.upsert_task(essay("Half done", "demo:2"), NOW)
+    assert save(remote, db, files_for(tmp_path, log="traceback"), with_db=False)
+    folder = shared(remote, tmp_path)
+    assert (folder / "logs" / "last-run.log").read_text() == "traceback"
+    assert titles(folder / "compass.db") == ["Essay"]
+
+
+def test_a_failed_first_run_creates_nothing(remote, tmp_path):
+    """A branch without a database would block every later sync."""
+    assert save(remote, tmp_path / "x.db", files_for(tmp_path, log="x"), with_db=False) is False
+    assert git("branch", "--list", cwd=remote) == ""
+
+
+def test_a_first_run_can_create_the_branch(remote, laptop, tmp_path):
+    assert save(remote, laptop, files_for(tmp_path, brief="# first"), with_db=True)
+    assert titles(shared(remote, tmp_path) / "compass.db") == ["Essay"]
+
+
+def test_saving_the_same_files_again_adds_no_commit(remote, laptop, tmp_path):
+    sync(remote, laptop)
+    files = files_for(tmp_path, log="same")
+    save(remote, laptop, files, with_db=False)
+    count = commits(remote)
+    save(remote, laptop, files, with_db=False)
+    assert commits(remote) == count
+
+
+def today_brief(folder: Path) -> Path:
+    path = folder / "briefs" / f"{datetime.now(CONFIG.tz).date()}.md"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("# SECRET BRIEF Essay")
+    return path
+
+
+def test_compass_state_prints_nothing_personal(tmp_path, remote, laptop, monkeypatch, capsys):
+    write_config(tmp_path, remote)
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["state", "restore"]) == 0
+    assert "starting fresh" in capsys.readouterr().out
+    with Store("compass.db") as store:
+        store.upsert_task(essay("SECRET TITLE"), NOW)
+        store.log_run("morning", NOW, NOW, "partial", "SECRET ERROR")
+    today_brief(tmp_path)
+    (tmp_path / "run.log").write_text("SECRET LOG")
+    assert cli.main(["state", "save", "--log", "run.log"]) == 0
+    out, err = capsys.readouterr()
+    assert out == "Saved the database and today's brief. Run status: partial.\n" and err == ""
+    assert cli.main(["state", "restore"]) == 0
+    assert "Restored" in capsys.readouterr().out
+
+
+def test_compass_state_save_fails_without_a_brief(tmp_path, remote, laptop, monkeypatch, capsys):
+    sync(remote, laptop)
+    write_config(tmp_path, remote)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "run.log").write_text("SECRET LOG")
+    assert cli.main(["state", "save", "--log", "run.log"]) == 1
+    out, err = capsys.readouterr()
+    assert "No brief was written" in err and "logs/last-run.log" in err
+    assert "SECRET" not in out + err
+    assert (shared(remote, tmp_path) / "logs" / "last-run.log").read_text() == "SECRET LOG"
+
+
+def test_compass_state_demo(monkeypatch, capsys):
+    monkeypatch.chdir(REPO)
+    assert cli.main(["state", "restore", "--demo"]) == 0
+    assert "Restored the database" in capsys.readouterr().out
+
+
+# --- the workflow file -----------------------------------------------------------------------
+
+def test_the_morning_workflow_keeps_personal_data_out_of_the_public_repo():
+    text = (REPO / ".github" / "workflows" / "morning.yml").read_text()
+    workflow = yaml.safe_load(text)
+    assert set(workflow[True]) == {"schedule", "workflow_dispatch"}  # YAML reads `on` as True
+    assert workflow["permissions"] == {"contents": "read"}
+    steps = workflow["jobs"]["brief"]["steps"]
+    assert not any("upload" in step.get("uses", "") for step in steps)
+    runs = [step["run"] for step in steps if "compass brief" in step.get("run", "")]
+    assert runs == ['compass brief > "$RUNNER_TEMP/run.log" 2>&1']

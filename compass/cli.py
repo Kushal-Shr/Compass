@@ -36,7 +36,7 @@ from .orchestrator import (
 )
 from .outputs.brief import FLAG_TEXT
 from .store import Store
-from .sync import SyncError, SyncResult, sync
+from .sync import SyncError, SyncResult, restore, save, sync
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
 DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real ones of the same date
@@ -484,19 +484,24 @@ def _sync_message(result: SyncResult) -> str:
     return "Updated the local database from the shared one." + unsent
 
 
+def _demo_repo(folder: Path) -> str:
+    repo = folder / "shared.git"
+    subprocess.run(["git", "init", "--quiet", "--bare", str(repo)], check=True,
+                   capture_output=True)
+    return str(repo)
+
+
 def _demo_sync(config: Config, pull_only: bool) -> None:
     """A pretend shared repo in a temporary folder: create it, log some time, sync again."""
     with tempfile.TemporaryDirectory(prefix="compass-demo-") as folder:
-        repo, db = Path(folder) / "shared.git", str(Path(folder) / "laptop.db")
-        subprocess.run(["git", "init", "--quiet", "--bare", str(repo)], check=True,
-                       capture_output=True)
+        repo, db = _demo_repo(Path(folder)), str(Path(folder) / "laptop.db")
         with Store(db) as store:
             refresh([DemoSource()], store, config, DEMO_TODAY)
-        print(_sync_message(sync(str(repo), db)))
+        print(_sync_message(sync(repo, db)))
         with Store(db) as store:
             store.add_progress("demo:110", 45, "demo", "cli", DEMO_TODAY)
         print("Logged 45 min on demo:110.")
-        print(_sync_message(sync(str(repo), db, push=not pull_only)))
+        print(_sync_message(sync(repo, db, push=not pull_only)))
 
 
 def _cmd_sync(args: argparse.Namespace) -> int:
@@ -511,6 +516,54 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         print(_sync_message(sync(config.sync.repo, DB_PATH, push=not args.pull_only)))
     except (SyncError, sqlite3.Error) as exc:
         print(f"Sync failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _demo_state(config: Config) -> None:
+    """One scheduled run on fake data against a temporary repo, and the next one's restore."""
+    with tempfile.TemporaryDirectory(prefix="compass-demo-") as folder:
+        root = Path(folder)
+        repo, db = _demo_repo(root), root / "run.db"
+        with Store(str(db)) as store:
+            brief = morning([DemoSource()], store, config, DEMO_TODAY, brief_dir=root / "briefs")
+        save(repo, db, {f"briefs/{brief.name}": brief}, with_db=True)
+        print("Saved the demo database and brief to a temporary repo.")
+        restore(repo, root / "next.db")
+        print("Restored the database, as the next run would.")
+
+
+def _cmd_state(args: argparse.Namespace) -> int:
+    """The scheduled run's two ends. Its logs are public, so this prints no personal data."""
+    config = load_config()
+    try:
+        if args.demo:
+            _demo_state(config)
+            return 0
+        if not config.sync.repo:
+            print("Set sync.repo in config.yaml to your private state repo.", file=sys.stderr)
+            return 1
+        if args.action == "restore":
+            found = restore(config.sync.repo, DB_PATH)
+            print("Restored the shared database." if found
+                  else "No shared database yet: starting fresh.")
+            return 0
+        brief = Path("briefs") / f"{datetime.now(config.tz).date().isoformat()}.md"
+        written = brief.is_file()
+        files = {f"briefs/{brief.name}": brief} if written else {}
+        if args.log and Path(args.log).is_file():
+            files["logs/last-run.log"] = Path(args.log)
+        saved = save(config.sync.repo, DB_PATH, files, with_db=written)
+        if not written:
+            where = ("See logs/last-run.log in the state repo." if saved and files
+                     else "Nothing could be saved to the state repo.")
+            print(f"No brief was written for today. {where}", file=sys.stderr)
+            return 1
+        with Store(DB_PATH) as store:
+            status = store.last_run_status("morning") or "unknown"
+        print(f"Saved the database and today's brief. Run status: {status}.")
+    except (SyncError, sqlite3.Error) as exc:
+        print(f"State {args.action} failed: {exc}", file=sys.stderr)
         return 1
     return 0
 
@@ -601,6 +654,9 @@ def build_parser() -> argparse.ArgumentParser:
     syncing = add("sync", "share compass.db with the scheduled run", _cmd_sync)
     syncing.add_argument("--pull-only", action="store_true",
                          help="only update this laptop: upload nothing")
+    state = add("state", "for the scheduled run: fetch or upload the shared database", _cmd_state)
+    state.add_argument("action", choices=["restore", "save"])
+    state.add_argument("--log", help="with save: a log file to upload as logs/last-run.log")
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)

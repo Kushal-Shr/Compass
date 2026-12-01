@@ -18,6 +18,8 @@ The scheduled run (`compass state restore` and `compass state save`) starts from
 database and uploads its own back, with the day's brief and the run's log. Its derived data wins.
 User rows the laptop added meanwhile are merged in first, also after a rejected push.
 
+A full sync also runs by itself after each log (`compass log` and the MCP `log_progress` tool).
+
 Git only runs inside temporary folders, so the Compass checkout is never touched.
 """
 

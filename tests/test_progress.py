@@ -208,6 +208,7 @@ def test_logged_time_shows_in_compass_tasks(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "load_env", lambda: None)
     monkeypatch.setattr(cli, "build_sources", lambda config, secrets: ([], []))
+    monkeypatch.setattr(cli, "_share", lambda config: True)  # sharing is tested in test_sync.py
     store = Store("compass.db")
     store.upsert_task(essay(), DEMO_TODAY)
     store.set_estimate("demo:1", 120, DEMO_TODAY)

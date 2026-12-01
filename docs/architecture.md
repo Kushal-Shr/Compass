@@ -198,7 +198,7 @@ In phase 6 the dashboard and the HTTP MCP endpoint can be one ASGI app behind on
 | Stage | Phases | Morning run | Who owns `compass.db` | MCP | Dashboard |
 |---|---|---|---|---|---|
 | Prototype | 1–2 | laptop, by hand | laptop | stdio in Claude Desktop | localhost |
-| Scheduled | 3–5 | GitHub Actions cron | Actions, stored on the `state` branch. The laptop adds user rows with `compass sync` | stdio, pull-sync at startup | localhost |
+| Scheduled | 3–5 | GitHub Actions cron | Actions, stored on the `state` branch of a separate **private** repo. The laptop adds user rows with `compass sync` | stdio, pull-sync at startup | localhost |
 | Server | 6–9 | server scheduler, local time | server disk, daily backup | HTTPS + OAuth, stdio kept | hosted, behind login |
 
 Nothing in `engine/`, `agents/` or `connectors/` knows which stage it's in. Only `Secrets` sources (`.env`, Actions secrets, host secrets) and the scheduler change.

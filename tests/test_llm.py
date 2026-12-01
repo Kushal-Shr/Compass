@@ -202,6 +202,25 @@ def test_api_errors_become_clear_llm_errors():
         llm.call("writer", "s", "p")
 
 
+def test_no_sign_in_at_all_is_an_llm_error(monkeypatch, tmp_path):
+    """The real SDK client with no key anywhere, so a missing secret means the template brief."""
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    nowhere = anthropic.Anthropic(base_url="http://127.0.0.1:9", max_retries=0)
+    store = Store(":memory:")
+    llm = LLM(make_config(), store, lambda: NOW, client=nowhere)
+    with pytest.raises(LLMError, match="No Claude sign-in"):
+        llm.call("writer", "s", "p")
+
+
+def test_another_type_error_is_not_hidden():
+    llm, _, _ = make_llm(TypeError("a real bug"))
+    with pytest.raises(TypeError, match="a real bug"):
+        llm.call("writer", "s", "p")
+
+
 def test_config_budgets_must_be_positive():
     with pytest.raises(ValidationError):
         make_config(writer=0)

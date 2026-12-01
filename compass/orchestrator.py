@@ -8,7 +8,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 
 from pydantic import BaseModel
@@ -27,9 +27,9 @@ from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
 from .engine.warnings import Warning, check
 from .models import Change, DayPlan, Event, Internships, Job, JobBoard, Task
-from .outputs.brief import BriefData, render_template, save_brief
+from .outputs.brief import BriefData, not_listed, render_template, save_brief
 from .store import Store
-from .views import due_soon
+from .views import DUE_SOON_DAYS, due_soon
 
 FETCH_PAST_DAYS = 7    # fetch a week back, so recently overdue work is seen
 FETCH_AHEAD_DAYS = 14
@@ -229,6 +229,50 @@ def brief_data(r: Refresh, config: Config, now: datetime,
         errors=r.errors + list(job_errors), notes=r.notes,
         titles={t.id: t.title for t in r.tasks}, jobs=internships,
     )
+
+
+class SourceFailed(Exception):
+    """A source reported an error instead of raising it."""
+
+
+class BriefCheck(BaseModel):
+    day: date
+    expected: list[Task]  # unsubmitted, due on `day` or in the days after it that the brief covers
+    missing: list[Task]   # those the brief's due list doesn't have
+
+
+def check_brief(source: Source, store: Store, config: Config, now: datetime, day: date,
+                brief_dir: Path | str = "briefs",
+                clock: Callable[[], datetime] | None = None) -> BriefCheck:
+    """Fetch `source` again and compare it with the brief saved for `day`. Logs a `check` run.
+
+    The window starts at midnight on `day` and ends 14 days later. That's never more than the
+    brief covers, so something due just past its horizon isn't reported. Raises
+    FileNotFoundError without a brief, and whatever stops the fetch.
+    """
+    status, errors = "failed", ""
+    try:
+        text = (Path(brief_dir) / f"{day.isoformat()}.md").read_text(encoding="utf-8")
+        start = datetime.combine(day, time(0), tzinfo=config.tz)
+        end = datetime.combine(day + timedelta(days=DUE_SOON_DAYS), time(0), tzinfo=config.tz)
+        found = source.fetch(start, end)
+        if not found.ok:
+            raise SourceFailed(f"{found.source} ({found.error})")
+        expected = sorted((t for t in found.tasks
+                           if not t.submitted and t.due is not None and start <= t.due < end),
+                          key=lambda t: (t.due, t.id))
+        result = BriefCheck(day=day, expected=expected,
+                            missing=not_listed(text, expected, config.tz))
+        if result.missing:
+            errors = f"{len(result.missing)} missing from the brief"
+        else:
+            status = "ok"
+        return result
+    except Exception as exc:
+        errors = _error_text(exc)
+        raise
+    finally:
+        store.log_run("check", now, clock() if clock else now, status, errors)
 
 
 def morning(sources: Sequence[Source], store: Store, config: Config, now: datetime,

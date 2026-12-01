@@ -21,7 +21,7 @@ from pydantic import BaseModel
 
 from ..outputs.brief import (
     BriefData, day_label, duration, _until, change_lines, due_line, header_lines, internship_lines,
-    render_template,
+    match_text, render_template,
 )
 from .llm import LLM, LLMError
 
@@ -104,10 +104,6 @@ def _times(text: str) -> set[str]:
     return {f"{int(h):02d}:{m}" for h, m in _TIME.findall(text)}
 
 
-def _norm(text: str) -> str:
-    return " ".join(text.replace("**", "").replace("\\", "").split()).casefold()
-
-
 def write_brief(data: BriefData, llm: LLM) -> Written:
     payload = json.dumps(prompt_data(data), ensure_ascii=False, separators=(",", ":"))
     try:
@@ -121,8 +117,8 @@ def write_brief(data: BriefData, llm: LLM) -> Written:
     if invented:
         return _fallback(data, f"Claude's brief had {len(invented)} time(s) not in the data")
 
-    found = _norm(body)
-    missing = [t for t in data.due if _norm(t.title) not in found]
+    found = match_text(body)
+    missing = [t for t in data.due if match_text(t.title) not in found]
     text = "\n".join(header_lines(data)) + "\n" + body.strip() + "\n"
     note = ""
     if missing:

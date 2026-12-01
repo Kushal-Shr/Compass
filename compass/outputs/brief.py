@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from datetime import date, datetime, timedelta
+from itertools import groupby
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -265,6 +266,52 @@ def render_template(data: BriefData) -> str:
 
     lines += internship_lines(data)
     return "\n".join(lines)
+
+
+# --- reading a saved brief -------------------------------------------------------------------
+
+def match_text(text: str) -> str:
+    """Text as compared between titles and a brief: no bold or escapes, one space, any case."""
+    return " ".join(text.replace("**", "").replace("\\", "").split()).casefold()
+
+
+def _due_list(text: str) -> list[str]:
+    """The lines under "## Due ..." and "## Also due", from the template or the writer."""
+    lines, inside = [], False
+    for line in text.splitlines():
+        if line.startswith("## "):
+            inside = line[3:].strip().casefold().startswith(("due", "also due"))
+        elif inside and line.strip() and not line.startswith("#"):
+            lines.append(match_text(line))
+    return lines
+
+
+def not_listed(text: str, tasks: list[Task], tz: ZoneInfo) -> list[Task]:
+    """The tasks with no line of their own in the brief's due list, in due order.
+
+    One line accounts for one task, so two tasks sharing a title need two lines. A title only
+    counts as a whole ("Lab 1" isn't found in "Lab 10"), and longer titles claim their lines
+    first. Among equal ones, a line with the course and due time goes to that task.
+    """
+    lines = _due_list(text)
+    waiting: list[Task] = []
+
+    def length(t: Task) -> int:
+        return len(match_text(t.title))
+
+    for _, group in groupby(sorted(tasks, key=length, reverse=True), key=length):
+        left = list(group)
+        for exact in (True, False):
+            for t in list(left):
+                title = re.compile(rf"(?<!\w){re.escape(match_text(t.title))}(?!\w)")
+                details = (match_text(t.course), f"{t.due.astimezone(tz):%H:%M}") if exact else ()
+                for i, line in enumerate(lines):
+                    if title.search(line) and all(d in line for d in details):
+                        del lines[i]
+                        left.remove(t)
+                        break
+        waiting += left
+    return sorted(waiting, key=lambda t: (t.due, t.id))
 
 
 def save_brief(text: str, day: date, directory: Path | str = "briefs") -> Path:

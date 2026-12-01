@@ -20,7 +20,7 @@ from .agents.llm import LLM, LLMError
 from .agents.scout import select_daily
 from .config import Config, Profile, load_config, load_env, load_profile
 from .connectors.canvas import CanvasError, CanvasSource
-from .connectors.gcal import GCalError, GCalSource, google_credentials
+from .connectors.gcal import GCalError, GCalSource, RefreshLogin, google_credentials
 from .connectors.jobs_ats import AtsJobsSource
 from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
@@ -392,7 +392,8 @@ def _cmd_gcal_check(args: argparse.Namespace) -> int:
     start = datetime.combine(today, datetime.min.time(), tzinfo=config.tz)
     end = start + timedelta(days=15)
     try:
-        source = GCalSource(secrets.google_client_file, config.calendars, config.tz)
+        source = GCalSource(secrets.google_client_file, config.calendars, config.tz,
+                            login=RefreshLogin.from_secrets(secrets))
         events = source.fetch(start, end).events
     except GCalError as exc:
         print(f"Google Calendar check failed: {exc}", file=sys.stderr)

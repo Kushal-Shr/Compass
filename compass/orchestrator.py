@@ -19,7 +19,7 @@ from .agents.writer import write_brief
 from .config import Config, Profile, Secrets
 from .connectors.base import Source, SourceResult
 from .connectors.canvas import CanvasError, CanvasSource
-from .connectors.gcal import GCalSource
+from .connectors.gcal import GCalSource, RefreshLogin
 from .connectors.jobs_ats import AtsJobsSource, board_from_url
 from .engine.estimate import auto_estimates
 from .engine.jobs import dedupe, filter_jobs
@@ -49,9 +49,10 @@ def build_sources(config: Config, secrets: Secrets,
             notes.append(f"canvas not configured ({exc})")
     else:
         notes.append("canvas not configured (set CANVAS_BASE_URL and CANVAS_TOKEN in .env)")
-    if Path(token_file).exists():
+    login = RefreshLogin.from_secrets(secrets)
+    if login or Path(token_file).exists():
         sources.append(GCalSource(secrets.google_client_file, config.calendars, config.tz,
-                                  token_file=token_file))
+                                  token_file=token_file, login=login))
     else:
         notes.append("gcal not configured (run: compass auth google)")
     return sources, notes

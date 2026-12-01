@@ -113,6 +113,19 @@ def test_load_env_reads_file_and_env_overrides(tmp_path):
     assert secrets.anthropic_api_key is None
 
 
+def test_load_env_reads_the_google_values_and_hides_them(tmp_path):
+    secrets = load_env(tmp_path / "missing.env", environ={
+        "GOOGLE_CLIENT_ID": "fake-client-id",
+        "GOOGLE_CLIENT_SECRET": "fakefakefakefake",
+        "GOOGLE_REFRESH_TOKEN": "dummydummydummy",
+    })
+    assert secrets.google_client_id == "fake-client-id"
+    assert secrets.google_client_secret.get_secret_value() == "fakefakefakefake"
+    assert secrets.google_refresh_token.get_secret_value() == "dummydummydummy"
+    shown = f"{secrets!r} {secrets.model_dump()}"
+    assert "fakefakefakefake" not in shown and "dummydummydummy" not in shown
+
+
 def test_load_env_without_file(tmp_path):
     secrets = load_env(tmp_path / "missing.env", environ={})
     assert secrets == Secrets()

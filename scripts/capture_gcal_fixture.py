@@ -78,7 +78,7 @@ def main() -> int:
     titles = 0
     fixture: dict = {"calendars": {}}
     try:
-        for c, calendar_id in enumerate(config.calendars, start=1):
+        for c, calendar_id in enumerate(source.calendar_ids(), start=1):
             pages = []
             for p, page in enumerate(source.iter_pages(calendar_id, start, end), start=1):
                 items = []

@@ -200,6 +200,11 @@ def test_configured_sources_are_built(tmp_path):
     secrets = Secrets(canvas_base_url="https://canvas.example.edu", canvas_token="fakefakefakefake")
     sources, notes = build_sources(CONFIG, secrets, token_file=token)
     assert [s.name for s in sources] == ["canvas", "gcal"] and notes == []
+    on_actions = Secrets(google_client_id="fake-client-id",
+                         google_client_secret="fakefakefakefake",
+                         google_refresh_token="dummydummydummy")
+    sources, _ = build_sources(CONFIG, on_actions, token_file=tmp_path / "no-token.json")
+    assert [s.name for s in sources] == ["gcal"]
     bad = Secrets(canvas_base_url="http://canvas.example.edu", canvas_token="fakefakefakefake")
     _, notes = build_sources(CONFIG, bad, token_file=token)
     assert notes and "https" in notes[0]

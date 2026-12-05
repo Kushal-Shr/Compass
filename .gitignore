@@ -23,4 +23,4 @@ client_secret_*.json
 profile.yaml
 courses/
 tailored/
-resume/
+/resume/

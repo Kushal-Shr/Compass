@@ -1,6 +1,7 @@
 """Resume reader (step 4.4): find the main file and list sections in the `resume/` folder."""
 
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -80,3 +81,15 @@ def test_resume_check_explains_a_folder_without_a_main_file(tmp_path, monkeypatc
     monkeypatch.chdir(tmp_path)
     assert cli.main(["resume-check"]) == 1
     assert "documentclass" in capsys.readouterr().err
+
+
+def test_fixtures_arent_git_ignored_but_the_real_resume_is():
+    """An unanchored `resume/` rule once kept tests/fixtures/resume/ out of git, so CI failed."""
+    def ignored(path):
+        return subprocess.run(["git", "check-ignore", "--quiet", "--no-index", path],
+                              cwd=REPO).returncode == 0
+
+    fixtures = [str(p.relative_to(REPO)) for p in (REPO / "tests" / "fixtures").rglob("*")
+                if p.is_file() and p.name != ".DS_Store"]
+    assert fixtures and [p for p in fixtures if ignored(p)] == []
+    assert ignored("resume/main.tex") and ignored("resume/tailored/x.tex")

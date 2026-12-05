@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -355,3 +356,25 @@ def morning(sources: Sequence[Source], store: Store, config: Config, now: dateti
     info = [f"writer ({written.note})"] if written and written.by == "claude" and written.note else []
     finish("partial" if problems else "ok", "; ".join(problems + info))
     return path
+
+
+def tailored_slug(job: Job) -> str:
+    """A safe file name from the company and title, which come from web pages."""
+    def part(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40].strip("-")
+    return "-".join(p for p in (part(job.company), part(job.title)) if p) or "job"
+
+
+def save_tailored(folder: Path, job: Job, tex: str) -> Path:
+    """Write a tailored resume into `folder`/tailored/. An existing copy is never overwritten."""
+    out = folder / "tailored"
+    out.mkdir(parents=True, exist_ok=True)
+    slug, n = tailored_slug(job), 1
+    while True:
+        path = out / (f"{slug}.tex" if n == 1 else f"{slug}-{n}.tex")
+        try:
+            with path.open("x", encoding="utf-8", newline="") as file:
+                file.write(tex)
+            return path
+        except FileExistsError:
+            n += 1

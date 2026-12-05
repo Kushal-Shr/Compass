@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import difflib
 import os
 import socket
 import sqlite3
@@ -21,19 +22,21 @@ from pydantic import ValidationError
 from .agents.demo_llm import DemoLLM
 from .agents.llm import LLM, LLMError
 from .agents.scout import select_daily
+from .agents.tailor import TailorError, tailor
 from .config import Config, Profile, load_config, load_env, load_profile
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, RefreshLogin, google_credentials
+from .connectors import resume
 from .connectors.jobs_ats import AtsJobsSource
 from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
 from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
-from .demo import DEMO_TODAY
+from .demo import DEMO_DESCRIPTION, DEMO_JOB, DEMO_RESUME, DEMO_TODAY
 from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection, source_stats
 from .models import Job
 from .orchestrator import (
     BriefCheck, JobSearch, SourceFailed, build_sources, check_brief, fetch_jobs, find_internships,
-    merge_job_finds, morning, refresh, scout_listings,
+    merge_job_finds, morning, refresh, save_tailored, scout_listings,
 )
 from .outputs.brief import FLAG_TEXT, day_label
 from .store import Store
@@ -267,6 +270,93 @@ def _cmd_canvas_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_resume_check(args: argparse.Namespace) -> int:
+    """File names and section titles only, never resume text."""
+    if args.demo:
+        with tempfile.TemporaryDirectory(prefix="compass-resume-") as folder:
+            Path(folder, "main.tex").write_text(DEMO_RESUME, encoding="utf-8")
+            return _print_resume(Path(folder))
+    folder = Path("resume")
+    if not any(folder.glob("**/*.tex")):
+        print("Put your resume (main.tex and any files it uses) in the resume/ folder here.",
+              file=sys.stderr)
+        return 1
+    return _print_resume(folder)
+
+
+def _print_resume(folder: Path) -> int:
+    try:
+        files = resume.resume_files(folder)
+        main = resume.main_file(folder)
+        found = resume.sections(folder, main)
+    except resume.ResumeError as exc:
+        print(f"Resume check failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Files ({len(files)}): " + ", ".join(str(f) for f in files[:30])
+          + (f", and {len(files) - 30} more" if len(files) > 30 else ""))
+    print(f"Main file: {main}")
+    print(f"Sections ({len(found)}): " + (", ".join(found) or "none found"))
+    return 0 if found else 1
+
+
+def _cmd_tailor(args: argparse.Namespace) -> int:
+    """A copy of the resume aimed at one job. This calls Claude (not with --demo)."""
+    config = load_config()
+    folder = Path("resume")
+    if args.demo:
+        job, description, original = DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME
+        profile, llm = load_profile(DEMO_PROFILE), DemoLLM()
+    else:
+        if not args.job_id or not args.description:
+            print("Usage: compass tailor <job-id or link> --description job.txt (the job ID is "
+                  "shown by `compass jobs`; paste the job description into the file).",
+                  file=sys.stderr)
+            return 1
+        try:
+            description = Path(args.description).read_text(encoding="utf-8")
+            main = folder / resume.main_file(folder)
+            with main.open(encoding="utf-8", newline="") as file:
+                original = file.read()
+        except (OSError, UnicodeError, resume.ResumeError) as exc:
+            print(f"Couldn't read the input: {exc}", file=sys.stderr)
+            return 1
+        store = Store(DB_PATH)
+        merge_job_finds(store)
+        saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+        job = next((j for j in saved if args.job_id in (j.id, j.url)), None)
+        if job is None:
+            print(f"No saved listing with the ID or link {args.job_id!r}. `compass jobs` shows "
+                  "them.", file=sys.stderr)
+            return 1
+        try:
+            profile = load_profile("profile.yaml")
+        except (OSError, ValueError, yaml.YAMLError):
+            profile = None  # only helps recognise technology names
+        llm = LLM(config, store, lambda: datetime.now(config.tz))
+        print("Asking Claude for edits (this can take a minute)...", file=sys.stderr)
+    try:
+        result = tailor(job, description, original, profile, llm)
+    except (TailorError, LLMError) as exc:
+        print(f"Tailoring failed, nothing written: {exc}", file=sys.stderr)
+        return 1
+    print(f"{job.company}: {job.title}")
+    for heading, lines in (("Changes", result.changes), ("Refused", result.reverted)):
+        print(f"\n## {heading} ({len(lines)})")
+        for line in lines:
+            print(f"- {line}")
+    diff = list(difflib.unified_diff(original.splitlines(), result.tex.splitlines(),
+                                     "your resume", "tailored", n=0, lineterm=""))
+    if diff:
+        print("\n## Diff\n" + "\n".join(diff))
+    else:
+        print("\nThe copy would be the same as your resume.")
+    if args.demo or args.dry_run:
+        print("\nNothing written" + (" (demo)." if args.demo else " (dry run)."))
+        return 0
+    print(f"\nWrote {save_tailored(folder, job, result.tex)}. Read it before you use it.")
+    return 0
+
+
 def _cmd_jobs_check(args: argparse.Namespace) -> int:
     """Counts per source. Reads public pages and APIs (no login, `.env` not loaded).
 
@@ -346,6 +436,7 @@ def _print_job(job: Job, config: Config, head: str = "", reason: str = "") -> No
     print(f"  {job.location or 'Remote'} · posted {posted:%a %b} {posted.day} · "
           f"{', '.join(job.sources)}")
     print(f"  {job.url}")
+    print(f"  id: {job.id}")
 
 
 def _show_scored(jobs: list[Job], store: Store, profile: Profile, config: Config,
@@ -774,6 +865,12 @@ def build_parser() -> argparse.ArgumentParser:
     auth.add_argument("--no-browser", action="store_true",
                       help="print the sign-in link instead of opening a browser")
     auth.set_defaults(func=_cmd_auth)
+    add("resume-check", "list the files and sections of your resume in resume/",
+        _cmd_resume_check)
+    tail = add("tailor", "make a copy of your resume aimed at one job", _cmd_tailor)
+    tail.add_argument("job_id", nargs="?", help="the job's ID or link, as `compass jobs` shows it")
+    tail.add_argument("--description", metavar="FILE", help="a text file with the job description")
+    tail.add_argument("--dry-run", action="store_true", help="show the changes without writing")
     gcheck = sub.add_parser("gcal-check", help="count Google Calendar events per day")
     gcheck.set_defaults(func=_cmd_gcal_check)
     lcheck = sub.add_parser("llm-check", help="make one tiny Claude call and show token counts")

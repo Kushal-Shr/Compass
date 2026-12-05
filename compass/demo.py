@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from .models import Event, Task
+from .models import Event, Job, Task
 
 DEMO_TZ = ZoneInfo("America/Chicago")
 DEMO_TODAY = datetime(2026, 11, 30, 7, 0, tzinfo=DEMO_TZ)  # a Monday
@@ -143,3 +143,65 @@ DEMO_LEVER = [
      "createdAt": int(_at(-2, "10:00").timestamp() * 1000),
      "hostedUrl": "https://jobs.lever.co/sampleanalytics/demo-3"},
 ]
+
+
+# A made-up resume for `compass resume-check --demo` and `compass tailor --demo`, with the sb2nov
+# template's command names.
+DEMO_RESUME = r"""\documentclass[11pt]{article}
+\newcommand{\resumeSubheading}[4]{\item \textbf{#1} \hfill #2 \\ \textit{#3} \hfill \textit{#4}}
+\newcommand{\resumeProjectHeading}[2]{\item #1 \hfill #2}
+\newcommand{\resumeItem}[1]{\item #1}
+\newcommand{\resumeSubHeadingListStart}{\begin{itemize}}
+\newcommand{\resumeSubHeadingListEnd}{\end{itemize}}
+\newcommand{\resumeItemListStart}{\begin{itemize}}
+\newcommand{\resumeItemListEnd}{\end{itemize}}
+\begin{document}
+\begin{center}Sample Student $|$ sample@example.edu\end{center}
+
+\section{Education}
+Example State University, B.S. in Computer Science
+
+\section{Experience}
+% \section{Old section}
+\resumeSubHeadingListStart
+  \resumeSubheading{Software Engineering Intern}{May 2026 -- Aug 2026}{Example Co}{Remote}
+    \resumeItemListStart
+      \resumeItem{Wrote unit tests for the billing service, raising coverage by 30\%.}
+      \resumeItem{Built a Python data pipeline that loads 12 tables into PostgreSQL.}
+    \resumeItemListEnd
+\resumeSubHeadingListEnd
+
+\section{Projects}
+\resumeSubHeadingListStart
+  \resumeProjectHeading{\textbf{Study Planner} $|$ \emph{Python, SQLite}}{}
+    \resumeItemListStart
+      \resumeItem{Developed a planner that schedules study blocks around calendar events.}
+    \resumeItemListEnd
+  \resumeProjectHeading{\textbf{Recipe Box} $|$ \emph{React, Firebase}}{}
+    \resumeItemListStart
+      \resumeItem{Created a web app for saving and sharing recipes.}
+    \resumeItemListEnd
+\resumeSubHeadingListEnd
+
+\section*{Technical \textbf{Skills}}
+\textbf{Languages}{: JavaScript, Python, SQL.}
+\end{document}
+"""
+
+DEMO_JOB = Job(id="job:demo:tailor", source="github", company="Sample Systems",
+               title="Data Engineering Intern", location="Austin, TX",
+               url="https://example.com/jobs/data-intern")
+DEMO_DESCRIPTION = ("Sample Systems is looking for a data engineering intern to build Python "
+                    "pipelines and SQL models. Kubernetes is a plus.")
+# What Claude "answers" in the demo. The first rewording adds a technology, so code refuses it.
+DEMO_TAILORING = {
+    "rewordings": [
+        {"id": "b1", "text": "Wrote unit tests for the billing service with Kubernetes, raising "
+                             "coverage by 30%."},
+        {"id": "b2", "text": "Built a data pipeline in Python that loads 12 tables into "
+                             "PostgreSQL."},
+    ],
+    "orders": [{"id": "e1", "bullets": ["b2", "b1"]}],
+    "projects": ["e2"],
+    "skills": [{"id": "s1", "items": ["Python", "SQL", "JavaScript"]}],
+}

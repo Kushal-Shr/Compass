@@ -1,0 +1,275 @@
+r"""Tailored resume (step 4.5): reading the LaTeX, the truthfulness check, writing a copy, and
+`compass tailor`. A fake LLM answers; the resume is the made-up one in `demo.py`."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from compass import cli
+from compass.agents.llm import LLMError
+from compass.agents.tailor import SYSTEM, Edits, TailorError, tailor
+from compass.demo import DEMO_DESCRIPTION, DEMO_JOB, DEMO_RESUME, DEMO_TAILORING, DEMO_TODAY
+from compass.engine.resume_tex import check_rewording, escape, parse, plain, render
+from compass.models import Job
+from compass.orchestrator import save_tailored, tailored_slug
+from compass.store import Store
+
+REPO = Path(__file__).resolve().parent.parent
+PREAMBLE = DEMO_RESUME[:DEMO_RESUME.index("\\section{Education}")]  # includes the contact line
+
+
+class FakeLLM:
+    def __init__(self, **edits):
+        self.edits = {"rewordings": [], "orders": [], "projects": [], "skills": []} | edits
+        self.calls = []
+
+    def call(self, agent, system, prompt, schema=None, **kw):
+        self.calls.append((agent, system, prompt))
+        return schema.model_validate(self.edits)
+
+
+def run(**edits):
+    return tailor(DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME, None, FakeLLM(**edits))
+
+
+def reword(bullet, text):
+    return run(rewordings=[{"id": bullet, "text": text}])
+
+
+# --- reading -------------------------------------------------------------------------------------
+
+def test_parse_finds_entries_bullets_projects_and_skills():
+    resume = parse(DEMO_RESUME)
+    assert [e.heading.split(" | ")[0] for e in resume.entries] == [
+        "Software Engineering Intern", "Study Planner", "Recipe Box"]
+    assert [e.is_project for e in resume.entries] == [False, True, True]
+    assert list(resume.bullets) == ["b1", "b2", "b3", "b4"]
+    assert resume.bullets["b1"][1].text == ("Wrote unit tests for the billing service, raising "
+                                            "coverage by 30%.")
+    [line] = resume.skills
+    assert (line.label, line.names) == ("Languages", ["JavaScript", "Python", "SQL"])
+
+
+def test_commented_out_entries_are_ignored():
+    tex = DEMO_RESUME.replace("  \\resumeProjectHeading{\\textbf{Recipe",
+                              "  % \\resumeItem{Old thing}\n  \\resumeProjectHeading{\\textbf{Recipe")
+    assert len(parse(tex).bullets) == 4
+
+
+def test_no_edits_leaves_the_file_identical():
+    assert render(parse(DEMO_RESUME)) == DEMO_RESUME
+
+
+def test_plain_and_escape():
+    assert plain(r"\textbf{A \& B} $|$ \href{https://x.example/a_b}{\underline{Link}} 5\%") == \
+        "A & B | Link 5%"
+    hostile = r"\input{/etc/passwd} 100% & $x_1 #{}^~"
+    out = escape(hostile)
+    assert "\\input" not in out and plain(escape("A & B 5% #1 a_b")) == "A & B 5% #1 a_b"
+    assert out.startswith(r"\textbackslash{}input\{")
+
+
+# --- the truthfulness check ----------------------------------------------------------------------
+
+OLD = "Built a Python data pipeline that loads 12 tables into PostgreSQL."
+
+
+@pytest.mark.parametrize("new", [
+    "Built a data pipeline in Python that loads 12 tables into PostgreSQL.",
+    "Built a Python pipeline loading 12 tables into PostgreSQL.",
+])
+def test_reordering_and_trimming_pass(new):
+    assert check_rewording(OLD, new) is None
+
+
+@pytest.mark.parametrize("new, why", [
+    (OLD.replace("pipeline", "pipeline on Kubernetes"), '"Kubernetes"'),
+    (OLD.replace("12", "50"), "number"),
+    (OLD.replace(" 12", ""), "number"),
+    (OLD.replace("12", "twelve"), "number"),
+    (OLD.replace("Built a", "Led a team that built a"), '"Led"'),
+    (OLD.replace("data pipeline", "scalable data pipeline"), '"scalable"'),
+    (OLD.replace(" into PostgreSQL", ""), '"PostgreSQL"'),
+    (OLD.replace("Python ", ""), '"Python"'),
+    ("A Python data pipeline that loads 12 tables into PostgreSQL.", '"Built"'),
+    ("", "empty"),
+    (OLD + " Built a Python data pipeline that loads into PostgreSQL tables.", "longer"),
+])
+def test_anything_new_or_missing_is_refused(new, why):
+    assert why in check_rewording(OLD, new)
+
+
+def test_numbers_cannot_swap_places():
+    old = "Cut load time 30% and raised engagement 40%."
+    assert "number" in check_rewording(old, "Cut load time 40% and raised engagement 30%.")
+
+
+def test_words_from_the_entry_heading_are_allowed_but_not_from_elsewhere():
+    old = "Created a web app for saving recipes."
+    new = "Created a React web app for saving recipes."
+    assert check_rewording(old, new, "Recipe Box | React, Firebase") is None
+    assert '"React"' in check_rewording(old, new, "Study Planner | Python")
+
+
+# --- the agent -----------------------------------------------------------------------------------
+
+def test_adding_a_technology_that_isnt_in_the_resume_is_reverted():
+    result = reword("b2", OLD.replace("pipeline", "pipeline on Kubernetes"))
+    assert result.tex == DEMO_RESUME and not result.changes
+    assert "Kubernetes" in result.reverted[0]
+
+
+def test_changing_30_percent_to_50_is_reverted():
+    result = reword("b1", "Wrote unit tests for the billing service, raising coverage by 50%.")
+    assert result.tex == DEMO_RESUME and "number" in result.reverted[0]
+
+
+def test_the_preamble_and_contact_line_are_unchanged_byte_for_byte():
+    result = tailor(DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME, None, FakeLLM(**DEMO_TAILORING))
+    assert result.tex != DEMO_RESUME and result.tex.startswith(PREAMBLE)
+    for header in ("\\section{Education}", "\\section{Experience}", "\\section{Projects}",
+                   "\\section*{Technical \\textbf{Skills}}"):
+        assert result.tex.count(header) == 1
+
+
+def test_accepted_edits_are_applied():
+    result = tailor(DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME, None, FakeLLM(**DEMO_TAILORING))
+    resume = parse(result.tex)
+    assert [b.text[:11] for b in resume.entries[0].bullets] == ["Built a dat", "Wrote unit "]
+    assert [e.heading.split(" | ")[0] for e in resume.entries[1:]] == ["Study Planner"]
+    assert resume.skills[0].names == ["Python", "SQL", "JavaScript"]
+    assert "Kubernetes" not in result.tex and len(result.reverted) == 1
+
+
+def test_projects_can_swap_places():
+    result = run(projects=["e3", "e2"])
+    assert result.tex.index("Recipe Box") < result.tex.index("Study Planner")
+    assert [b.text for e in parse(result.tex).entries for b in e.bullets][-1].startswith("Developed")
+
+
+def test_latex_in_a_rewording_cannot_run():
+    # Backslash commands made only of the bullet's own words still end up as text.
+    result = reword("b4", r"Created a web app for saving and sharing \recipes.")
+    assert r"\textbackslash{}recipes" in result.tex and r" \recipes" not in result.tex
+
+
+def test_a_bullet_with_formatting_is_not_reworded():
+    tex = DEMO_RESUME.replace("Created a web app", r"Created a \textbf{web} app")
+    result = tailor(DEMO_JOB, "x", tex, None,
+                    FakeLLM(rewordings=[{"id": "b4", "text": "Created an app."}]))
+    assert result.tex == tex and "formatting" in result.reverted[0]
+
+
+@pytest.mark.parametrize("edits", [
+    {"orders": [{"id": "e1", "bullets": ["b1"]}]},               # drops a bullet
+    {"orders": [{"id": "e1", "bullets": ["b1", "b3"]}]},         # moves one between entries
+    {"orders": [{"id": "e9", "bullets": []}]},
+    {"projects": ["e1"]},                                        # not a project
+    {"skills": [{"id": "s1", "items": ["Python", "SQL", "Go"]}]},
+    {"skills": [{"id": "s1", "items": ["Python", "SQL"]}]},
+    {"rewordings": [{"id": "b99", "text": "x"}]},
+])
+def test_bad_structure_is_refused(edits):
+    result = run(**edits)
+    assert result.tex == DEMO_RESUME and len(result.reverted) == 1
+
+
+def test_the_prompt_has_the_job_and_resume_but_no_contact_line_or_preamble():
+    llm = FakeLLM()
+    tailor(DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME, None, llm)
+    [(agent, system, prompt)] = llm.calls
+    assert (agent, system) == ("tailor", SYSTEM)
+    data = json.loads(prompt)
+    assert data["job"]["description"] == DEMO_DESCRIPTION
+    for hidden in ("Sample Student", "sample@example.edu", "documentclass", "newcommand",
+                   "Example State University", "https://"):
+        assert hidden not in prompt
+
+
+@pytest.mark.parametrize("description, tex", [
+    ("  ", DEMO_RESUME),
+    ("A job.", "\\documentclass{article}\\begin{document}\\section{X}\\end{document}"),
+])
+def test_unusable_input_never_calls_claude(description, tex):
+    llm = FakeLLM()
+    with pytest.raises(TailorError):
+        tailor(DEMO_JOB, description, tex, None, llm)
+    assert not llm.calls
+
+
+def test_the_schema_is_accepted_by_the_api_helper():
+    import anthropic
+    assert anthropic.transform_schema(Edits)["type"] == "object"
+
+
+# --- files and command ---------------------------------------------------------------------------
+
+def test_file_names_are_safe_and_copies_are_never_overwritten(tmp_path):
+    job = Job(id="job:github:x", source="github", company="../../Evil Co!", title="A/B Intern" * 20,
+              url="https://example.com")
+    assert "/" not in tailored_slug(job) and ".." not in tailored_slug(job)
+    first, second = save_tailored(tmp_path, job, "one"), save_tailored(tmp_path, job, "two")
+    assert first.parent == tmp_path / "tailored" and second.name.endswith("-2.tex")
+    assert (first.read_text(), second.read_text()) == ("one", "two")
+
+
+def test_demo_command_writes_nothing(monkeypatch, capsys):
+    monkeypatch.chdir(REPO)
+    monkeypatch.setattr(cli, "save_tailored", lambda *a: pytest.fail("wrote"))
+    assert cli.main(["tailor", "--demo"]) == 0
+    out = capsys.readouterr().out
+    assert 'b1 adds "Kubernetes"' in out and "+\\textbf{Languages}{: Python" in out
+    assert "Nothing written (demo)" in out
+
+
+@pytest.fixture
+def folder(tmp_path, monkeypatch):
+    """A Compass folder with the demo resume, one saved job and a description file."""
+    (tmp_path / "config.yaml").write_text((REPO / "config.yaml").read_text())
+    (tmp_path / "resume").mkdir()
+    (tmp_path / "resume" / "main.tex").write_text(DEMO_RESUME)
+    (tmp_path / "job.txt").write_text(DEMO_DESCRIPTION)
+    monkeypatch.chdir(tmp_path)
+    with Store("compass.db") as store:
+        store.upsert_job(DEMO_JOB, DEMO_TODAY)
+    monkeypatch.setattr(cli, "LLM", lambda *a: FakeLLM(**DEMO_TAILORING))
+    return tmp_path
+
+
+@pytest.mark.parametrize("which", [DEMO_JOB.id, DEMO_JOB.url])
+def test_tailor_writes_a_copy_and_leaves_the_main_resume(folder, capsys, which):
+    main = (folder / "resume" / "main.tex").read_bytes()
+    assert cli.main(["tailor", which, "--description", "job.txt"]) == 0
+    copy = folder / "resume" / "tailored" / "sample-systems-data-engineering-intern.tex"
+    assert copy.read_text().startswith(PREAMBLE) and copy.read_text() != DEMO_RESUME
+    assert (folder / "resume" / "main.tex").read_bytes() == main
+    assert "Wrote resume/tailored/" in capsys.readouterr().out
+
+
+def test_dry_run_writes_nothing(folder, capsys):
+    assert cli.main(["tailor", DEMO_JOB.id, "--description", "job.txt", "--dry-run"]) == 0
+    assert not (folder / "resume" / "tailored").exists()
+    assert "## Diff" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("args, said", [
+    ([], "Usage"),
+    ([DEMO_JOB.id], "Usage"),
+    ([DEMO_JOB.id, "--description", "missing.txt"], "Couldn't read"),
+    (["job:github:none", "--description", "job.txt"], "No saved listing"),
+])
+def test_tailor_explains_bad_input(folder, capsys, args, said):
+    assert cli.main(["tailor", *args]) == 1
+    assert said in capsys.readouterr().err
+
+
+def test_a_failed_call_writes_nothing(folder, monkeypatch, capsys):
+    class Down:
+        def call(self, *a, **k):
+            raise LLMError("Couldn't reach the Claude API (network).")
+
+    monkeypatch.setattr(cli, "LLM", lambda *a: Down())
+    assert cli.main(["tailor", DEMO_JOB.id, "--description", "job.txt"]) == 1
+    assert "nothing written" in capsys.readouterr().err
+    assert not (folder / "resume" / "tailored").exists()

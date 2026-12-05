@@ -23,7 +23,7 @@ The same picture in text, for terminals and Claude Code:
 ```
                  ┌────────────────────────── connectors/ ───────────────────────────┐
                  │ canvas   gcal   jobs_github  jobs_ats  jobs_google               │
-                 │ outlook  canvas_files  overleaf   demo                           │
+                 │ outlook  canvas_files  resume     demo                           │
                  └───────────────┬──────────────────────────────────────────────────┘
                                  │ SourceResult(tasks, events, jobs, emails, error)
                                  ▼                       (fetched in parallel threads)
@@ -34,7 +34,7 @@ The same picture in text, for terminals and Claude Code:
  │                                                                                         │
  │  agents/: writer, scout, inbox, tailor, cover ── every call via agents/llm.py           │
  │                                                                                         │
- │  actions/: calendar writer, delivery, overleaf push ── every write via actions/gate.py  │
+ │  actions/: calendar writer, delivery ──────────────── every write via actions/gate.py  │
  └───────────────┬─────────────────────────────────────────────────────────────────────────┘
                  ▼
           store.py ── compass.db (SQLite)          courses.db (FTS5, phase 6)
@@ -57,7 +57,7 @@ Dependencies point one way: down this table. A module may import from rows below
 | Entry points | `cli.py`, `mcp/server.py`, `outputs/dashboard.py` | Parse input, call workflows or views, format output | anything below | hold business logic |
 | Workflows | `orchestrator.py` (later `sync.py`) | Run a pipeline end to end, log it to `runs` | everything below | be imported by engine, agents or connectors |
 | Read side | `views.py`, `outputs/brief.py` | Build read models (`BriefData`, a course's plan, due soon) | store, engine, models | write to the store |
-| Outside writes | `actions/` | Calendar, delivery, Overleaf push | gate, models, config | run without the gate |
+| Outside writes | `actions/` | Calendar, delivery | gate, models, config | run without the gate |
 | Language | `agents/` | Prompt, call, verify, fall back | `agents/llm.py`, models, config | touch the store directly (only `llm.py` logs to `llm_calls`) |
 | Data in | `connectors/` | Fetch, page through results, convert to local time, map to models | models, config, `requests`, `agents/llm.py` (only alert parsing) | touch the store, read env or `config.yaml` |
 | Logic | `engine/` | Dates, slots, scores, filters, grades | models, config | do I/O, call `datetime.now()`, call Claude |
@@ -205,9 +205,9 @@ Nothing in `engine/`, `agents/` or `connectors/` knows which stage it's in. Only
 
 ## 9. Safety boundaries
 
-- **Secrets** enter through `load_env()` only, go to connectors through constructors, and never appear in a prompt, log, `repr`, tool result or error message. Overleaf and Git tokens are redacted from exceptions.
+- **Secrets** enter through `load_env()` only, go to connectors through constructors, and never appear in a prompt, log, `repr`, tool result or error message.
 - **Read-only scopes first.** Write scopes (`calendar.app.created` or `calendar.events`, `Mail.Send`) are added only in the phase that needs them.
-- **Writes outside Compass** all pass through `actions/gate.py` and are recorded in `audit`. Guards inside each action are code, not prompts: only `compass=1` events on the Compass calendar, only `tailored/` in Overleaf, mail only to the signed-in user.
+- **Writes outside Compass** all pass through `actions/gate.py` and are recorded in `audit`. Guards inside each action are code, not prompts: only `compass=1` events on the Compass calendar, mail only to the signed-in user.
 - **The model sees the minimum**: titles, courses, times, minutes, email snippets. No URLs with tokens, no full threads, no whole courses.
 - **Mentors never write graded work.** This is enforced by the Project instructions, which Compass generates.
 
@@ -231,6 +231,6 @@ These aren't in `plan/README.md` yet. Each one says which step it lands in.
 - **D3. A failed source is never merged.** Otherwise one Canvas outage marks every task missing. Also, a task is marked missing only if its stored due date falls inside the window that was fetched. *Lands in 1.3 and 1.9.*
 - **D4. `views.py` is the shared read layer** for the brief, the MCP tools and the dashboard. *Lands in 2.2, and 2.10 reuses it.*
 - **D5. User data is append-only rows with UUIDs**: `progress`, `estimate_overrides`, `application_events`, `habit_log`. `compass sync` carries all of them, not just `progress`. *Lands in 1.4 (overrides), 3.3 (sync), and 4.8 (applications).*
-- **D6. The write gate comes earlier**, at the first outside write (4.6, the Overleaf push), not 7.1. That way 4.6 and 5.7 don't build their own `write`/`enabled` flags only to replace them later.
+- **D6. The write gate comes earlier**, at the first outside write (5.7, brief delivery), not 7.1. That way 5.7 doesn't build its own `enabled` flag only to replace it later.
 - **D7. The MCP write rule** becomes "only `log_*` tools write, and only to append-only user tables". 9.3 adds `log_habit`, which contradicts "`log_progress` is the only tool that writes". Since step 3.7, a log is also followed by an automatic `compass sync` (to the private state repo), so it reaches the scheduled run. `log_job` (4.3) does the same.
 - **D8. Heavy tasks you start yourself run in Claude chat** on the Pro plan, not through the API: the internship web search (4.3) and browser help with applications (4.10). Chats reach Compass only through MCP tools, so code still validates what they log. Unattended runs keep using `agents/llm.py`. Compass never submits an application: you do. *Lands in 4.3 and 4.10.*

@@ -24,11 +24,12 @@ from .agents.scout import select_daily
 from .config import Config, Profile, load_config, load_env, load_profile
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, RefreshLogin, google_credentials
+from .connectors import resume
 from .connectors.jobs_ats import AtsJobsSource
 from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
 from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
-from .demo import DEMO_TODAY
+from .demo import DEMO_RESUME, DEMO_TODAY
 from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection, source_stats
 from .models import Job
 from .orchestrator import (
@@ -265,6 +266,35 @@ def _cmd_canvas_check(args: argparse.Namespace) -> int:
     print(f"Assignments due in the next 14 days: {s.in_window} ({s.submitted} already submitted)")
     print(f"Other assignments seen: {s.outside_window} outside that window, {s.undated} with no due date")
     return 0
+
+
+def _cmd_resume_check(args: argparse.Namespace) -> int:
+    """File names and section titles only, never resume text."""
+    if args.demo:
+        with tempfile.TemporaryDirectory(prefix="compass-resume-") as folder:
+            Path(folder, "main.tex").write_text(DEMO_RESUME, encoding="utf-8")
+            return _print_resume(Path(folder))
+    folder = Path("resume")
+    if not any(folder.glob("**/*.tex")):
+        print("Put your resume (main.tex and any files it uses) in the resume/ folder here.",
+              file=sys.stderr)
+        return 1
+    return _print_resume(folder)
+
+
+def _print_resume(folder: Path) -> int:
+    try:
+        files = resume.resume_files(folder)
+        main = resume.main_file(folder)
+        found = resume.sections(folder, main)
+    except resume.ResumeError as exc:
+        print(f"Resume check failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Files ({len(files)}): " + ", ".join(str(f) for f in files[:30])
+          + (f", and {len(files) - 30} more" if len(files) > 30 else ""))
+    print(f"Main file: {main}")
+    print(f"Sections ({len(found)}): " + (", ".join(found) or "none found"))
+    return 0 if found else 1
 
 
 def _cmd_jobs_check(args: argparse.Namespace) -> int:
@@ -774,6 +804,8 @@ def build_parser() -> argparse.ArgumentParser:
     auth.add_argument("--no-browser", action="store_true",
                       help="print the sign-in link instead of opening a browser")
     auth.set_defaults(func=_cmd_auth)
+    add("resume-check", "list the files and sections of your resume in resume/",
+        _cmd_resume_check)
     gcheck = sub.add_parser("gcal-check", help="count Google Calendar events per day")
     gcheck.set_defaults(func=_cmd_gcal_check)
     lcheck = sub.add_parser("llm-check", help="make one tiny Claude call and show token counts")

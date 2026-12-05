@@ -143,3 +143,16 @@ DEMO_LEVER = [
      "createdAt": int(_at(-2, "10:00").timestamp() * 1000),
      "hostedUrl": "https://jobs.lever.co/sampleanalytics/demo-3"},
 ]
+
+
+# A made-up resume for `compass resume-check --demo` (no real resume needed).
+DEMO_RESUME = r"""\documentclass[11pt]{article}
+\begin{document}
+\section{Education}
+Example State University, B.S. in Computer Science
+\section{Experience}
+% \section{Old section}
+\section{Projects}
+\section*{Technical \textbf{Skills}}
+\end{document}
+"""

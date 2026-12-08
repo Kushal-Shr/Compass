@@ -50,6 +50,10 @@ jobs:
     - vanshb03/Summer2027-Internships
     - speedyapply/2027-SWE-College-Jobs
     - speedyapply/2027-AI-College-Jobs
+  # New-grad full-time lists, read only once your profile's search includes new_grad.
+  new_grad_repos:
+    - SimplifyJobs/New-Grad-Positions
+    - vanshb03/New-Grad-2027
   # Company boards (Greenhouse, Lever) found in those lists' links. Checked in turns.
   max_boards_per_run: 150
   # The day's list takes the best listings scoring at least this (0-100), up to 20.

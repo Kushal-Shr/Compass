@@ -641,7 +641,7 @@ def test_the_mcp_command_uploads_only_real_logs_with_a_repo(tmp_path, monkeypatc
     monkeypatch.setattr(cli, "_pull_if_stale", lambda *a: None)
     given = []
 
-    def build(store, config, clock, share=None, profile=None):
+    def build(store, config, clock, share=None, profile=None, resume_folder=None):
         given.append(share)
         return type("Server", (), {"run": lambda self: None})()
 

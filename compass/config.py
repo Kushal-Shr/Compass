@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping
-from datetime import date, time
+from datetime import date, time, timedelta
 from pathlib import Path
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -85,6 +85,7 @@ Repo = Annotated[str, Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$
 
 class Jobs(_Section):
     github_repos: list[Repo] = []  # "owner/name" of public internship lists
+    new_grad_repos: list[Repo] = []  # new-grad lists, read only while new grad roles are wanted
     max_boards_per_run: int = Field(150, gt=0)  # Greenhouse and Lever boards, oldest first
     min_score: int = Field(60, ge=0, le=100)  # listings scoring lower aren't picked for the day
 
@@ -145,14 +146,56 @@ def load_config(path: str | Path = "config.yaml") -> Config:
 Text = Annotated[str, Field(min_length=1)]
 
 
+Kind = Literal["internship", "new_grad"]
+NOTICE_DAYS = 7  # the brief says so this long before the search switches
+
+
+class Season(_Section):
+    """One stretch of the job search: what is looked for, until when."""
+
+    name: str = Field(pattern=r"^(any|(Spring|Summer|Fall|Winter) 20\d\d)$")  # internships' season
+    until: date | None = None    # the last day; only the final entry may leave it out
+    kinds: list[Kind] = Field(default=["internship"], min_length=1)
+
+    def describe(self) -> str:
+        parts = []
+        if "internship" in self.kinds:
+            parts.append("internships for any upcoming season" if self.name == "any"
+                         else f"{self.name} internships")
+        if "new_grad" in self.kinds:
+            parts.append("new-grad full-time roles")
+        return " and ".join(parts)
+
+
+Answer = Annotated[str, Field(max_length=200, pattern=r"^[^\n\r]*$")]
+Link = Annotated[str, Field(max_length=200, pattern=r"^$|^https://\S+$")]
+
+
+class ApplicationAnswers(_Section):
+    """What Claude may type into an application form for you (step 4.10): name, contact details
+    and links, nothing else. Unknown keys are refused, so nothing sensitive can slip in."""
+
+    name: Answer = ""
+    email: Answer = ""
+    phone: Answer = ""
+    location: Answer = ""     # city and state
+    linkedin: Link = ""
+    github: Link = ""
+    website: Link = ""
+
+
 class Profile(_Section):
     """The user as a job candidate (`profile.yaml`, git-ignored). The scout agent sends Claude
     everything but `graduation` and `work_authorization`."""
 
     roles: list[Text] = Field(min_length=1)
     locations: list[Text] = Field(min_length=1)
-    season: Text                 # e.g. "Summer 2027"
-    season_until: date           # the last day that season is searched
+    # Either `season` and `season_until` (internships only), or `seasons` for a search that
+    # switches. `season`, `season_until` and `kinds` are the stretch `on(day)` picked.
+    season: str = ""
+    season_until: date | None = None
+    seasons: list[Season] = []
+    kinds: list[Kind] = ["internship"]
     graduation: str = Field(pattern=r"^\d{4}-(0[1-9]|1[0-2])$")  # quoted "YYYY-MM"
     work_authorization: Text
     skills: list[Text] = Field(min_length=1)
@@ -160,6 +203,58 @@ class Profile(_Section):
     # Start of tailored resume file names: <resume_name>_<company>.tex (never sent to Claude)
     full_name: str = Field(default="", max_length=80)  # signs cover letters; never sent to Claude
     resume_name: str = Field(default="resume", pattern=r"^[A-Za-z0-9_-]{1,60}$")
+    application: ApplicationAnswers | None = None  # sent to Claude only with an application kit
+
+    @model_validator(mode="before")
+    @classmethod
+    def _one_way_of_saying_when(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        if data.get("seasons"):
+            if data.get("season") or data.get("season_until") or "kinds" in data:
+                raise ValueError("use either `seasons`, or `season` with `season_until`")
+        elif data.get("season") and data.get("season_until"):
+            data["seasons"] = [{"name": data["season"], "until": data["season_until"]}]
+        else:
+            raise ValueError("`season` with `season_until`, or `seasons`, is required")
+        return data
+
+    @model_validator(mode="after")
+    def _stretches_in_order(self):
+        ends = [s.until for s in self.seasons[:-1]]
+        if None in ends:
+            raise ValueError("only the last entry of `seasons` may leave out `until`")
+        dated = ends + [u for u in (self.seasons[-1].until,) if u]
+        if dated != sorted(set(dated)):
+            raise ValueError("`seasons` must be in order, each ending after the one before")
+        first = self.seasons[0]
+        if not self.season:  # as written in the file: show the first stretch
+            self.__dict__.update(season=first.name, season_until=first.until, kinds=first.kinds)
+        return self
+
+    def active(self, day: date) -> Season:
+        """The first stretch that hasn't ended; after the last one's end, still the last."""
+        return next((s for s in self.seasons if s.until is None or day <= s.until),
+                    self.seasons[-1])
+
+    def on(self, day: date) -> Profile:
+        """This profile as it applies on `day`: `season`, `season_until` and `kinds` filled in."""
+        now = self.active(day)
+        return self.model_copy(update={"season": now.name, "season_until": now.until,
+                                       "kinds": now.kinds})
+
+    def switch_notice(self, day: date) -> str:
+        """One line during the week before the search changes, else ""."""
+        i = self.seasons.index(self.active(day))
+        current = self.seasons[i]
+        if current.until is None or i + 1 >= len(self.seasons):
+            return ""
+        switch = current.until + timedelta(days=1)
+        if not 0 < (switch - day).days <= NOTICE_DAYS:
+            return ""
+        return (f"On {switch:%B} {switch.day} the job search switches from {current.describe()} "
+                f"to {self.seasons[i + 1].describe()}.")
 
 
 def load_profile(path: str | Path = "profile.yaml") -> Profile:

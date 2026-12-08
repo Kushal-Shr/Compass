@@ -21,7 +21,7 @@ from ..models import Application, Change, DayPlan, Internships, Job, Task
 from ..views import DUE_SOON_DAYS
 
 FLAG_TEXT = {"citizenship": "US citizenship required", "no_sponsorship": "no visa sponsorship",
-             "advanced_degree": "advanced degree required"}
+             "advanced_degree": "advanced degree required", "new_grad": "new-grad full-time"}
 
 
 class BriefData(BaseModel):
@@ -37,6 +37,7 @@ class BriefData(BaseModel):
     titles: dict[str, str] = {}  # task ID -> title, to describe changes and unplaced tasks
     jobs: Internships | None = None  # None when internships weren't searched
     applications: ApplicationsView | None = None
+    notice: str = ""  # something about to change, such as the job search switching
 
     @property
     def tz(self) -> ZoneInfo:
@@ -131,7 +132,9 @@ def header_lines(data: BriefData) -> list[str]:
         lines.append(f"> **Source failed:** {error}. Its data is from the last good run.")
     for note in data.notes:
         lines.append(f"> **Not configured:** {note}.")
-    if data.errors or data.notes:
+    if data.notice:
+        lines.append(f"> **Heads up:** {data.notice}")
+    if data.errors or data.notes or data.notice:
         lines.append("")
     return lines
 

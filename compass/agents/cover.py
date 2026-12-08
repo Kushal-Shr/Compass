@@ -95,6 +95,8 @@ class Cover(BaseModel):
 def prompt_for(job: Job, description: str, resume_tex: str, profile: Profile,
                stories: str = "") -> str:
     profile_data = profile.model_dump(include={"roles", "skills", "experience", "season"})
+    if profile_data["season"] == "any":
+        del profile_data["season"]
     data = {"job": {"company": job.company, "title": job.title,
                     "description": description[:DESCRIPTION_CHARS]},
             "profile": profile_data, "resume": resume_payload(parse(resume_tex))}

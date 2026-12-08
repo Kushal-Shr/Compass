@@ -17,6 +17,7 @@ import json
 import re
 from collections.abc import Callable
 from datetime import date, datetime
+from pathlib import Path
 
 from mcp.server import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -24,7 +25,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from .. import views
 from ..config import Config, Profile
 from ..models import STATUSES, Block, Task
-from ..orchestrator import log_job_find
+from ..orchestrator import application_kit, log_job_find, track_application
 from ..store import Store
 
 _URL = re.compile(r"(?:\b[a-z][a-z0-9+.-]*://|\bwww\.)\S+", re.IGNORECASE)
@@ -45,10 +46,11 @@ def _json(data: dict) -> str:
 
 def build_server(store: Store, config: Config, clock: Callable[[], datetime],
                  share: Callable[[], bool] | None = None,
-                 profile: Profile | None = None) -> MCPServer:
+                 profile: Profile | None = None,
+                 resume_folder: Path | None = None) -> MCPServer:
     """`clock` returns an aware datetime in the configured timezone. `share` uploads what was
     just logged and says whether it worked. It must not print or raise. `profile` is only for
-    `get_job_hunt`."""
+    `get_job_hunt` and the application kit. `resume_folder` is where tailored PDFs are."""
     server = MCPServer("compass", log_level="WARNING")
 
     def when(dt: datetime) -> str:
@@ -159,6 +161,42 @@ def build_server(store: Store, config: Config, clock: Callable[[], datetime],
             "applications": [item(a) for a in found.applications if status in (None, a.status)]})
 
     @server.tool(structured_output=False)
+    async def get_application_kit(job_id: str) -> str:
+        """For filling ONE application the user named: the job, its apply link, the tailored
+        resume and cover letter files on their computer, and the only answers you may type. Leave
+        every other field blank and list it. Never press the final Submit button, create an
+        account, type a password, solve a CAPTCHA, accept terms or sign. Read-only."""
+        try:
+            kit = application_kit(store, job_id, profile, resume_folder)
+        except (KeyError, ValueError) as exc:
+            raise ToolError(_text(str(exc.args[0]))) from None
+        out = kit.model_dump()
+        out["company"], out["title"] = _text(kit.company), _text(kit.title)
+        return json.dumps(out, ensure_ascii=False)  # the links are the point, so not hidden
+
+    @server.tool(structured_output=False)
+    async def log_application(job_id: str, status: str) -> str:
+        """Record what the user says happened with an application: saved, applied, interview,
+        offer, rejected or withdrawn. Only call it after the user tells you (for "applied": that
+        they pressed Submit). Each call adds a new entry that can't be edited or removed. If the
+        result says `uploaded` is false, the entry is saved: don't log it again."""
+        if status not in STATUSES:
+            raise ToolError(f"status is one of {', '.join(STATUSES)}. Nothing was logged.")
+        now = clock()
+        try:
+            app = track_application(
+                store, job_id, status, now, now.astimezone(config.tz).date(),
+                via={"saved": "save", "applied": "apply"}.get(status, "status"),
+                folder=resume_folder,
+                resume_name=profile.resume_name if profile else "resume")
+        except (KeyError, ValueError) as exc:
+            raise ToolError(_text(f"{exc.args[0]} Nothing was logged.")) from None
+        return _json(uploaded({
+            "job_id": app.job_id, "company": _text(app.company), "title": _text(app.title),
+            "status": app.status,
+            "follow_up": _day(app.follow_up_on) if app.follow_up_on else None}))
+
+    @server.tool(structured_output=False)
     async def log_progress(task_id: str, minutes: int, note: str = "") -> str:
         """Record time the user says they spent on a task (1 to 600 minutes) and return the time
         remaining. Only log a number the user gave you. Each call adds a new entry that can't be
@@ -180,7 +218,8 @@ def build_server(store: Store, config: Config, clock: Callable[[], datetime],
 
     @server.tool(structured_output=False)
     async def get_job_hunt() -> str:
-        """For an internship hunt: what to search for, the oldest posting date accepted, the
+        """For an internship (and, when `looking_for` says so, new-grad job) hunt: what to search
+        for, the oldest posting date accepted, the
         sites Compass already covers, and recent listings it already has. Call it before
         searching."""
         if profile is None:
@@ -190,6 +229,7 @@ def build_server(store: Store, config: Config, clock: Callable[[], datetime],
         hunt = views.job_hunt(store, profile, config, clock())
         return _json({
             "roles": hunt.roles, "locations": hunt.locations, "season": hunt.season,
+            "looking_for": hunt.looking_for,
             "country": "United States (including remote roles open to the US)",
             "today": hunt.today.isoformat(),
             "oldest_posted_date_accepted": hunt.earliest.isoformat(),

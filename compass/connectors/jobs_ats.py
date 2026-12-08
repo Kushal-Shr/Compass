@@ -1,4 +1,5 @@
-"""Company job boards on Greenhouse and Lever (public APIs, no login): internships only.
+"""Company job boards on Greenhouse and Lever (public APIs, no login): internships, and new-grad
+roles once the search asks for them (told apart by their titles).
 
 The boards to check come from apply links already in the `jobs` table (`board_from_url`). The
 caller passes them oldest-checked first. At most `max_boards` are requested per run, with a
@@ -18,6 +19,7 @@ from zoneinfo import ZoneInfo
 import requests
 from pydantic import BaseModel
 
+from ..engine.jobs import NEW_GRAD, title_kind
 from ..models import Job, JobBoard
 from .base import SourceResult
 from .jobs_github import clean_url
@@ -36,7 +38,6 @@ _GREENHOUSE_HOSTS = {"boards.greenhouse.io", "job-boards.greenhouse.io",
                      "boards.eu.greenhouse.io", "job-boards.eu.greenhouse.io"}
 _LEVER_HOSTS = {"jobs.lever.co": "lever", "jobs.eu.lever.co": "lever_eu"}
 _BOARD = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")  # goes into a request path
-_INTERN = re.compile(r"\bintern(ship)?s?\b", re.IGNORECASE)  # not "internal" or "international"
 
 
 def board_from_url(url: str) -> tuple[str, str] | None:
@@ -58,34 +59,37 @@ def board_from_url(url: str) -> tuple[str, str] | None:
 
 
 def is_internship(title: str) -> bool:
-    return bool(_INTERN.search(title))
+    return title_kind(title) == "internship"
 
 
-def _greenhouse(data: Any, board: JobBoard, tz: ZoneInfo) -> list[Job]:
+def _greenhouse(data: Any, board: JobBoard, tz: ZoneInfo, kinds: Sequence[str]) -> list[Job]:
     jobs = []
     for item in data["jobs"]:
         title = " ".join((item.get("title") or "").split())
         url = clean_url(item.get("absolute_url") or "")
-        if not (is_internship(title) and url and item.get("id")):
+        kind = title_kind(title)
+        if not (kind in kinds and url and item.get("id")):
             continue
         posted = item.get("first_published") or item.get("updated_at")
         location = ((item.get("location") or {}).get("name") or "").strip()
         jobs.append(Job(
             id=f"job:greenhouse:{item['id']}", source="greenhouse", title=title, url=url,
+            flags=[NEW_GRAD] if kind == NEW_GRAD else [],
             company=board.company or item.get("company_name") or board.board,
             location=location, remote="remote" in location.casefold(),
             posted_at=datetime.fromisoformat(posted).astimezone(tz) if posted else None))
     return jobs
 
 
-def _lever(data: Any, board: JobBoard, tz: ZoneInfo) -> list[Job]:
+def _lever(data: Any, board: JobBoard, tz: ZoneInfo, kinds: Sequence[str]) -> list[Job]:
     if not isinstance(data, list):
         raise ValueError("expected a list of postings")
     jobs = []
     for item in data:
         title = " ".join((item.get("text") or "").split())
         url = clean_url(item.get("hostedUrl") or "")
-        if not (is_internship(title) and url and item.get("id")):
+        kind = title_kind(title)
+        if not (kind in kinds and url and item.get("id")):
             continue
         categories = item.get("categories") or {}
         places = categories.get("allLocations") or [categories.get("location")]
@@ -93,6 +97,7 @@ def _lever(data: Any, board: JobBoard, tz: ZoneInfo) -> list[Job]:
         created = item.get("createdAt")  # milliseconds since 1970
         jobs.append(Job(
             id=f"job:lever:{item['id']}", source="lever", title=title, url=url,
+            flags=[NEW_GRAD] if kind == NEW_GRAD else [],
             company=board.company or board.board, location=location,
             remote=item.get("workplaceType") == "remote" or "remote" in location.casefold(),
             posted_at=datetime.fromtimestamp(created / 1000, timezone.utc).astimezone(tz)
@@ -119,8 +124,10 @@ class AtsJobsSource:
 
     def __init__(self, boards: Sequence[JobBoard], tz: ZoneInfo,
                  max_boards: int = DEFAULT_MAX_BOARDS, session: Any = None,
-                 sleep: Callable[[float], None] = time.sleep):
+                 sleep: Callable[[float], None] = time.sleep,
+                 kinds: Sequence[str] = ("internship",)):
         self._boards = list(boards)[:max_boards]
+        self._kinds = tuple(kinds)
         self._tz = tz
         self._session = session or requests.Session()
         self._sleep = sleep
@@ -158,7 +165,7 @@ class AtsJobsSource:
                 continue
             try:
                 parse = _greenhouse if board.provider == "greenhouse" else _lever
-                found = parse(response.json(), board, self._tz)
+                found = parse(response.json(), board, self._tz, self._kinds)
             except (ValueError, KeyError, TypeError, AttributeError):
                 stats.error = "unexpected response"
                 continue

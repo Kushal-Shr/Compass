@@ -43,7 +43,7 @@ from .models import STATUSES, Application, Job
 from .orchestrator import (
     BriefCheck, JobSearch, SourceFailed, build_sources, check_brief, fetch_jobs, find_internships,
     merge_job_finds, morning, refresh, save_cover, save_description, save_tailored, scout_listings,
-    track_application,
+    track_application, application_kit, kit_text, save_kit,
 )
 from .outputs.brief import FLAG_TEXT, application_summary, day_label, follow_up_line
 from .outputs.cover_pdf import compile_letter
@@ -94,13 +94,26 @@ def _report(r) -> None:
         print(f"Source failed: {error}", file=sys.stderr)
 
 
-def _job_sources(config: Config, now: datetime,
-                 demo: bool) -> tuple[Source, Callable[..., AtsJobsSource]]:
-    """The internship lists, and a builder for the source that checks company boards."""
+def _kinds_wanted(now: datetime, demo: bool) -> list[str]:
+    """What the profile looks for on that day. Internships if there's no usable profile."""
+    try:
+        return load_profile(DEMO_PROFILE if demo else "profile.yaml").on(now.date()).kinds
+    except (OSError, ValueError, yaml.YAMLError):
+        return ["internship"]
+
+
+def _job_sources(config: Config, now: datetime, demo: bool,
+                 kinds: list[str]) -> tuple[Source, Callable[..., AtsJobsSource]]:
+    """The public lists for the kinds wanted, and a builder for the source that checks company
+    boards."""
     if demo:
         return demo_github_source(), demo_ats_source
-    return (GitHubJobsSource(config.jobs.github_repos, config.tz, now),
-            lambda due: AtsJobsSource(due, config.tz, max_boards=config.jobs.max_boards_per_run))
+    return (GitHubJobsSource(config.jobs.github_repos if "internship" in kinds else [],
+                             config.tz, now,
+                             new_grad_repos=config.jobs.new_grad_repos if "new_grad" in kinds
+                             else []),
+            lambda due: AtsJobsSource(due, config.tz, max_boards=config.jobs.max_boards_per_run,
+                                      kinds=kinds))
 
 
 def _job_search(run: Run, llm: LLM | None) -> tuple[JobSearch | None, list[str]]:
@@ -117,7 +130,8 @@ def _job_search(run: Run, llm: LLM | None) -> tuple[JobSearch | None, list[str]]
     except (ValidationError, yaml.YAMLError):  # the error text would quote the profile
         return None, [f"internships not configured ({path} is invalid: compare it with "
                       "profile.example.yaml)"]
-    github, ats = _job_sources(run.config, run.now, run.demo)
+    github, ats = _job_sources(run.config, run.now, run.demo,
+                               profile.on(run.now.date()).kinds)
     # The demo's scores are made up, so it needs no account even for this step.
     return JobSearch(github, ats, profile, DemoLLM() if run.demo else llm), []
 
@@ -416,6 +430,8 @@ def _cmd_cover(args: argparse.Namespace) -> int:
     if inputs is None:
         return 1
     job, description, original, profile, llm = inputs
+    if profile is not None:  # the season as it is today
+        profile = profile.on(DEMO_TODAY.date() if args.demo else datetime.now(config.tz).date())
     if profile is None:
         print("A cover letter needs profile.yaml (your skills and experience).", file=sys.stderr)
         return 1
@@ -515,7 +531,7 @@ def _cmd_jobs_check(args: argparse.Namespace) -> int:
     else:
         print("Add repos under jobs.github_repos in config.yaml first.", file=sys.stderr)
         return 1
-    github, ats = _job_sources(config, now, args.demo)
+    github, ats = _job_sources(config, now, args.demo, _kinds_wanted(now, args.demo))
     used: list[AtsJobsSource] = []  # kept for its per-board counts
 
     def boards(due):
@@ -642,7 +658,7 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
     else:
         now, store = datetime.now(config.tz), Store(DB_PATH)
     try:
-        profile = load_profile(DEMO_PROFILE if args.demo else "profile.yaml")
+        profile = load_profile(DEMO_PROFILE if args.demo else "profile.yaml").on(now.date())
     except FileNotFoundError:
         print("profile.yaml not found. Copy profile.example.yaml to profile.yaml and fill it in.",
               file=sys.stderr)
@@ -655,7 +671,8 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
     unique = dedupe(saved)
     jobs = filter_jobs(unique, profile, now, args.since)
     window = f"{args.since} h" if args.since % 24 or args.since == 48 else f"{args.since // 24} d"
-    print(f"{len(jobs)} listings: US or US-remote, {profile.season}, posted within {window}. "
+    wanted = profile.active(now.date()).describe()
+    print(f"{len(jobs)} listings: US or US-remote, {wanted}, posted within {window}. "
           f"From {len(saved)} saved, {len(unique)} after removing duplicates.")
     left_out = Counter(rejection(j, profile, now, args.since) for j in unique)
     unknown = left_out["unknown location"]
@@ -796,7 +813,8 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
         _pull_if_stale(store, config, clock())
         if config.sync.repo:
             share = lambda: _share(config)  # noqa: E731
-    build_server(store, config, clock, share, _hunt_profile(args.demo)).run()
+    build_server(store, config, clock, share, _hunt_profile(args.demo),
+                 resume_folder=None if args.demo else Path("resume")).run()
     return 0
 
 
@@ -1021,6 +1039,41 @@ def _cmd_track(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_kit(args: argparse.Namespace) -> int:
+    """The application kit as a file, for a chat that can't reach Compass. Submits nothing."""
+    config = load_config()
+    if args.demo:
+        store = _demo_memory()
+        store.upsert_job(DEMO_JOB, DEMO_TODAY)
+        ref = args.job_id or DEMO_JOB.id
+    else:
+        store, ref = Store(DB_PATH), args.job_id
+        if not ref:
+            print("Usage: compass kit <job-id or link> (`compass jobs` shows the IDs).",
+                  file=sys.stderr)
+            return 1
+    try:
+        profile = load_profile(DEMO_PROFILE if args.demo else "profile.yaml")
+    except (OSError, ValueError, yaml.YAMLError):
+        profile = None
+    try:
+        kit = application_kit(store, ref, profile, None if args.demo else Path("resume"))
+    except (KeyError, ValueError) as exc:
+        print(exc.args[0], file=sys.stderr)
+        return 1
+    text = kit_text(kit)
+    print(text)
+    if not kit.answers:
+        print("No answers set: add an `application:` section to profile.yaml (see "
+              "profile.example.yaml).", file=sys.stderr)
+    if args.demo:
+        print("Nothing written (demo).")
+        return 0
+    print(f"Wrote {save_kit(Path('resume'), kit, text)}. Attach it to the chat with "
+          "projects/apply-instructions.md.")
+    return 0
+
+
 def _cmd_applications(args: argparse.Namespace) -> int:
     """What's tracked, by stage, with follow-ups that are due. Reads only."""
     config = load_config()
@@ -1145,6 +1198,8 @@ def build_parser() -> argparse.ArgumentParser:
             track.add_argument("--resume", metavar="FILE",
                                help="the PDF sent, from resume/tailored/ (default: this company's)")
             track.add_argument("--cover", metavar="FILE", help="the cover letter sent, likewise")
+    kit = add("kit", "write what a chat needs to fill one application", _cmd_kit)
+    kit.add_argument("job_id", nargs="?", help="the job's ID or link")
     tracked = add("applications", "list tracked applications and follow-ups", _cmd_applications)
     tracked.add_argument("--status", choices=STATUSES)
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)

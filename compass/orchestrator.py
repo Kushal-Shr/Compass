@@ -21,6 +21,7 @@ from .config import Config, Profile, Secrets
 from .connectors.base import Source, SourceResult
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalSource, RefreshLogin
+from .connectors.job_description import public_https
 from .connectors.jobs_ats import AtsJobsSource, board_from_url
 from .engine.estimate import auto_estimates
 from .engine.jobs import (
@@ -194,10 +195,11 @@ def find_internships(search: JobSearch, store: Store, config: Config, now: datet
     if run.lists_complete:
         listed = {j.id for j in run.results[0].jobs}
         saved = [j for j in saved if j.source != "github" or j.id in listed]
-    recent = filter_jobs(dedupe(saved), search.profile, now.astimezone(config.tz))
+    wanted = search.profile.on(now.astimezone(config.tz).date())
+    recent = filter_jobs(dedupe(saved), wanted, now.astimezone(config.tz))
     notes: list[str] = []
     if search.llm is not None:
-        scouted = scout_listings(recent, store, search.profile, search.llm, progress)
+        scouted = scout_listings(recent, store, wanted, search.llm, progress)
         recent, notes = scouted.jobs, scouted.notes
     low = config.jobs.min_score
     qualified = select_daily(recent, low, target=(0, len(recent)))  # without the cap
@@ -258,12 +260,13 @@ def _plan_day(results: list[SourceResult], store: Store, config: Config, now: da
 def brief_data(r: Refresh, config: Config, now: datetime,
                internships: Internships | None = None,
                job_errors: Sequence[str] = (),
-               applications: ApplicationsView | None = None) -> BriefData:
+               applications: ApplicationsView | None = None, notice: str = "") -> BriefData:
     return BriefData(
         date=r.plan.date, now=now, timezone=config.timezone, plan=r.plan,
         due=due_soon(r.tasks, now), changes=r.changes, warnings=r.warnings,
         errors=r.errors + list(job_errors), notes=r.notes,
         titles={t.id: t.title for t in r.tasks}, jobs=internships, applications=applications,
+        notice=notice,
     )
 
 
@@ -344,7 +347,8 @@ def morning(sources: Sequence[Source], store: Store, config: Config, now: dateti
             results = fetching.result()
         r = _plan_day(results, store, config, now, notes)
         data = brief_data(r, config, now, internships, job_errors,
-                          views_applications(store, config, now))
+                          views_applications(store, config, now),
+                          jobs.profile.switch_notice(now.date()) if jobs else "")
         if llm is not None:
             progress("Writing the brief...")
         written = write_brief(data, llm) if llm is not None else None
@@ -379,6 +383,71 @@ def find_tailored(folder: Path, job: Job, resume_name: str = "resume") -> tuple[
     return newest(resume_name), newest(cover_name(resume_name))
 
 
+def saved_listing(store: Store, ref: str) -> Job | None:
+    """The saved listing or chat find with this ID or link. Reads only."""
+    listed = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    return next((j for j in [*listed, *(find_to_job(f) for f in store.get_job_finds())]
+                 if ref in (j.id, j.url)), None)
+
+
+class ApplicationKit(BaseModel):
+    """Everything a chat gets to fill one application, and nothing more."""
+
+    job_id: str
+    company: str
+    title: str
+    apply_link: str
+    resume_file: str = ""      # full path of the tailored PDF on this computer, "" if none
+    cover_letter_file: str = ""
+    answers: dict[str, str] = {}
+
+
+def application_kit(store: Store, ref: str, profile: Profile | None,
+                    folder: Path | None) -> ApplicationKit:
+    """Reads only. Raises KeyError for an unknown job and ValueError for one that mustn't be
+    filled this way (LinkedIn, Indeed, or a link that isn't https)."""
+    job = saved_listing(store, ref)
+    if job is None:
+        raise KeyError(f"No saved listing with the ID or link {ref!r}. `compass jobs` shows "
+                       "them.")
+    if not public_https(job.url):
+        raise ValueError("This listing can't be filled this way: only https application pages, "
+                         "never LinkedIn or Indeed. Apply by hand.")
+    resume_file = cover_file = ""
+    if folder is not None:
+        found = find_tailored(folder, job, profile.resume_name if profile else "resume")
+        resume_file, cover_file = (str((folder / "tailored" / f).resolve()) if f else ""
+                                   for f in found)
+    answers = profile.application.model_dump() if profile and profile.application else {}
+    return ApplicationKit(job_id=job.id, company=job.company, title=job.title,
+                          apply_link=job.url, resume_file=resume_file,
+                          cover_letter_file=cover_file,
+                          answers={k: v for k, v in answers.items() if v})
+
+
+def kit_text(kit: ApplicationKit) -> str:
+    """The kit as a file to attach to a chat that can't reach Compass."""
+    lines = [f"# Application kit: {kit.company}, {kit.title}", "",
+             f"- Job ID: {kit.job_id}", f"- Apply at: {kit.apply_link}",
+             f"- Resume PDF: {kit.resume_file or '(none made yet)'}",
+             f"- Cover letter PDF: {kit.cover_letter_file or '(none made yet)'}", "",
+             "## Answers you may type", ""]
+    lines += [f"- {k}: {v}" for k, v in kit.answers.items()] or ["(none set)"]
+    lines += ["", "Leave every other field blank and list it. Never press the final Submit."]
+    return "\n".join(lines) + "\n"
+
+
+def save_kit(folder: Path, job: ApplicationKit, text: str) -> Path:
+    """Write the kit into `folder`/tailored/ (git-ignored). A newer kit replaces the old one."""
+    out = folder / "tailored"
+    out.mkdir(parents=True, exist_ok=True)
+    named = Job(id=job.job_id, source="kit", company=job.company, title=job.title,
+                url=job.apply_link)
+    path = out / f"{tailored_slug(named)}.kit.md"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
 def track_application(store: Store, ref: str, status: str, now: datetime, today: date,
                       via: str = "status", happened_on: date | None = None, note: str = "",
                       resume_file: str = "", cover_file: str = "",
@@ -389,10 +458,8 @@ def track_application(store: Store, ref: str, status: str, now: datetime, today:
     `via` is "save", "apply" or "status". With `folder`, an apply with no files named picks up
     the tailored PDFs made for that company. Raises KeyError for an unknown job and ValueError
     for a step that can't be recorded; nothing is written then."""
-    merge_job_finds(store)
     events = store.get_application_events()
-    job = next((j for j in store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
-                if ref in (j.id, j.url)), None)
+    job = saved_listing(store, ref)
     if job is None:
         known = next((e for e in reversed(events) if ref in (e.job_id, e.url)), None)
         if known is None:

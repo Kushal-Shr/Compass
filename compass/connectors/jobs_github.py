@@ -24,6 +24,7 @@ from zoneinfo import ZoneInfo
 import requests
 from pydantic import BaseModel
 
+from ..engine.jobs import NEW_GRAD
 from ..models import Job
 from .base import SourceResult
 
@@ -231,8 +232,10 @@ class GitHubJobsSource:
     name = "github"
 
     def __init__(self, repos: Sequence[str], tz: ZoneInfo, now: datetime, session: Any = None,
-                 sleep: Callable[[float], None] = time.sleep):
-        self._repos = list(repos)
+                 sleep: Callable[[float], None] = time.sleep,
+                 new_grad_repos: Sequence[str] = ()):
+        self._new_grad = set(new_grad_repos)  # their listings are flagged as new-grad roles
+        self._repos = [*repos, *new_grad_repos]
         self._tz = tz
         self._today = now.astimezone(tz).date()
         self._session = session or requests.Session()
@@ -270,6 +273,8 @@ class GitHubJobsSource:
                 stats.error = "no listings table found (has the format changed?)"
                 continue
             for job in jobs:
+                if repo in self._new_grad:
+                    job = job.model_copy(update={"flags": sorted({*job.flags, NEW_GRAD})})
                 stats.open += 1
                 if job.posted_at is None:
                     stats.undated += 1

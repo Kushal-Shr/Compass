@@ -131,11 +131,12 @@ def upcoming(store: Store, config: Config, now: datetime, days: int = 7,
 
 
 class JobHunt(BaseModel):
-    """What a chat hunt is told. From the profile: roles, locations and season only."""
+    """What a chat hunt is told. From the profile: roles, locations, season and kinds only."""
 
     roles: list[str]
     locations: list[str]
     season: str
+    looking_for: str             # in words, e.g. "Summer 2027 internships"
     today: date
     earliest: date               # the oldest posting date that's accepted
     github_lists: list[str]      # read by Compass already, as are known company boards
@@ -148,6 +149,8 @@ def job_hunt(store: Store, profile: Profile, config: Config, now: datetime) -> J
     chat finds first, then the rest, newest first. Company boards are left out, since the hunt is
     told to skip those sites."""
     local = now.astimezone(config.tz)
+    looking_for = profile.active(local.date()).describe()
+    profile = profile.on(local.date())
     saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
     finds = [find_to_job(f) for f in store.get_job_finds()]
     ids = {j.id for j in saved}
@@ -156,7 +159,8 @@ def job_hunt(store: Store, profile: Profile, config: Config, now: datetime) -> J
     recent.sort(key=lambda j: "chat" not in j.sources)  # stable: newest first within each
     return JobHunt(
         roles=profile.roles, locations=profile.locations, season=profile.season,
-        today=local.date(), earliest=local.date() - timedelta(days=DEFAULT_HOURS // 24 - 1),
-        github_lists=config.jobs.github_repos,
+        looking_for=looking_for, today=local.date(), earliest=local.date() - timedelta(days=DEFAULT_HOURS // 24 - 1),
+        github_lists=config.jobs.github_repos
+        + (config.jobs.new_grad_repos if "new_grad" in profile.kinds else []),
         known=[(j.company, j.url) for j in recent[:HUNT_KNOWN_CAP]],
         known_left_out=max(len(recent) - HUNT_KNOWN_CAP, 0))

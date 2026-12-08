@@ -42,6 +42,7 @@ from .orchestrator import (
     merge_job_finds, morning, refresh, save_description, save_tailored, scout_listings,
 )
 from .outputs.brief import FLAG_TEXT, day_label
+from .outputs.resume_pdf import PdfError, compile_pdf
 from .store import Store
 from .sync import SyncError, SyncResult, restore, save, sync
 from .views import DUE_SOON_DAYS
@@ -366,9 +367,37 @@ def _cmd_tailor(args: argparse.Namespace) -> int:
         print("\nThe copy would be the same as your resume.")
     if args.demo or args.dry_run:
         print("\nNothing written" + (" (demo)." if args.demo else " (dry run)."))
+        if args.pdf:
+            print("--pdf needs a written copy, so no PDF was made.")
         return 0
-    print(f"\nWrote {save_tailored(folder, job, result.tex, profile.resume_name if profile else 'resume')}. Read it before you use it.")
+    path = save_tailored(folder, job, result.tex, profile.resume_name if profile else "resume")
+    print(f"\nWrote {path}. Read it before you use it.")
+    return _make_pdf(path) if args.pdf else 0
+
+
+def _make_pdf(tex: Path) -> int:
+    """Compile one tailored copy. The `.tex` stays whatever happens."""
+    print("Compiling the PDF (the first run can take a while)...", file=sys.stderr)
+    try:
+        made = compile_pdf(tex)
+    except PdfError as exc:
+        print(f"No PDF made. The .tex is kept as it was.\n{exc}", file=sys.stderr)
+        return 1
+    print(f"Wrote {made.pdf}" + (f" ({made.pages} page{'s' * (made.pages != 1)})." if made.pages
+                                 else "."))
+    if made.pages > 1:
+        print(f"Warning: it is {made.pages} pages long. A resume should fit on one page.",
+              file=sys.stderr)
     return 0
+
+
+def _cmd_pdf(args: argparse.Namespace) -> int:
+    """A PDF of a tailored copy that's already in resume/tailored/ (for example after editing)."""
+    tex, folder = Path(args.file).resolve(), Path("resume/tailored").resolve()
+    if tex.parent != folder or tex.suffix != ".tex":
+        print("Give a .tex file inside resume/tailored/.", file=sys.stderr)
+        return 1
+    return _make_pdf(tex)
 
 
 def _cmd_jobs_check(args: argparse.Namespace) -> int:
@@ -885,7 +914,10 @@ def build_parser() -> argparse.ArgumentParser:
     tail.add_argument("job_id", nargs="?", help="the job's ID or link, as `compass jobs` shows it")
     tail.add_argument("--description", metavar="FILE",
                       help="a text file with the job description (default: read the job's page)")
+    tail.add_argument("--pdf", action="store_true", help="also make a PDF of the copy (tectonic)")
     tail.add_argument("--dry-run", action="store_true", help="show the changes without writing")
+    pdf = add("pdf", "make a PDF of a tailored resume in resume/tailored/", _cmd_pdf)
+    pdf.add_argument("file", help="the .tex file")
     gcheck = sub.add_parser("gcal-check", help="count Google Calendar events per day")
     gcheck.set_defaults(func=_cmd_gcal_check)
     lcheck = sub.add_parser("llm-check", help="make one tiny Claude call and show token counts")

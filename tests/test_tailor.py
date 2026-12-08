@@ -316,3 +316,100 @@ def test_a_failed_call_writes_nothing(folder, monkeypatch, capsys):
     assert cli.main(["tailor", DEMO_JOB.id, "--description", "job.txt"]) == 1
     assert "nothing written" in capsys.readouterr().err
     assert not (folder / "resume" / "tailored").exists()
+
+
+# --- PDF (4.6) -----------------------------------------------------------------------------------
+
+class Compiler:
+    """Stands in for tectonic: writes a PDF and a log into --outdir, or fails."""
+
+    def __init__(self, pages=1, fail=False):
+        self.pages, self.fail, self.calls = pages, fail, []
+
+    def __call__(self, cmd, **kwargs):
+        import subprocess
+        self.calls.append(cmd)
+        out, tex = Path(cmd[cmd.index("--outdir") + 1]), Path(cmd[-1])
+        if self.fail:
+            return subprocess.CompletedProcess(cmd, 1, "", "note: Running TeX ...\n"
+                                                "error: x.tex:7: Undefined control sequence\n"
+                                                "! Undefined control sequence.\nl.7 \\bad\n")
+        (out / f"{tex.stem}.pdf").write_bytes(b"%PDF-1.5 fake")
+        (out / f"{tex.stem}.log").write_text(
+            f"Output written on {tex.stem}.xdv ({self.pages} page{'s' * (self.pages != 1)}, 99 b)")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+
+@pytest.fixture
+def copy(tmp_path):
+    (tmp_path / "resume" / "tailored").mkdir(parents=True)
+    (tmp_path / "resume" / "main.tex").write_text("main")
+    path = tmp_path / "resume" / "tailored" / "first_last_resume_acme.tex"
+    path.write_text("tailored")
+    return path
+
+
+def test_the_compile_is_untrusted_and_only_adds_the_pdf(copy):
+    from compass.outputs.resume_pdf import compile_pdf
+    run = Compiler(pages=1)
+    made = compile_pdf(copy, run, lambda name: "/bin/tectonic")
+    assert "--untrusted" in run.calls[0] and run.calls[0][0] == "/bin/tectonic"
+    assert made.pdf == copy.with_suffix(".pdf") and made.pdf.read_bytes().startswith(b"%PDF")
+    assert made.pages == 1 and copy.read_text() == "tailored"
+    assert sorted(p.name for p in copy.parent.iterdir()) == sorted([copy.name, made.pdf.name])
+    assert (copy.parents[1] / "main.tex").read_text() == "main"
+
+
+def test_a_failed_compile_keeps_the_tex_and_shows_the_error(copy):
+    from compass.outputs.resume_pdf import PdfError, compile_pdf
+    with pytest.raises(PdfError, match=r"x\.tex:7: Undefined control sequence"):
+        compile_pdf(copy, Compiler(fail=True), lambda name: "/bin/tectonic")
+    assert copy.read_text() == "tailored" and not copy.with_suffix(".pdf").exists()
+
+
+def test_a_missing_tectonic_gives_the_install_command(copy):
+    from compass.outputs.resume_pdf import PdfError, compile_pdf
+    with pytest.raises(PdfError, match="brew install tectonic"):
+        compile_pdf(copy, Compiler(), lambda name: None)
+
+
+def test_the_tailor_pdf_flag_compiles_the_new_copy(folder, monkeypatch, capsys):
+    run = Compiler(pages=2)
+    monkeypatch.setattr(cli, "compile_pdf",
+                        lambda tex: __import__("compass.outputs.resume_pdf", fromlist=["x"])
+                        .compile_pdf(tex, run, lambda name: "/bin/tectonic"))
+    assert cli.main(["tailor", DEMO_JOB.id, "--description", "job.txt", "--pdf"]) == 0
+    tailored = folder / "resume" / "tailored"
+    assert (tailored / "resume_samplesystems.pdf").exists()
+    captured = capsys.readouterr()
+    assert "(2 pages)" in captured.out and "Warning: it is 2 pages" in captured.err
+
+
+def test_a_failed_pdf_keeps_the_tex_and_exits_with_an_error(folder, monkeypatch, capsys):
+    from compass.outputs.resume_pdf import compile_pdf
+    monkeypatch.setattr(cli, "compile_pdf",
+                        lambda tex: compile_pdf(tex, Compiler(fail=True), lambda name: "/x"))
+    assert cli.main(["tailor", DEMO_JOB.id, "--description", "job.txt", "--pdf"]) == 1
+    assert (folder / "resume" / "tailored" / "resume_samplesystems.tex").exists()
+    assert "Undefined control sequence" in capsys.readouterr().err
+
+
+def test_pdf_flag_with_a_dry_run_makes_nothing(folder, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "compile_pdf", lambda tex: pytest.fail("compiled"))
+    assert cli.main(["tailor", DEMO_JOB.id, "--description", "job.txt", "--dry-run", "--pdf"]) == 0
+    assert "no PDF was made" in capsys.readouterr().out
+
+
+def test_the_pdf_command_takes_only_files_in_the_tailored_folder(folder, monkeypatch, capsys):
+    tailored = folder / "resume" / "tailored"
+    tailored.mkdir()
+    (tailored / "a.tex").write_text("x")
+    made = []
+    monkeypatch.setattr(cli, "compile_pdf", lambda tex: made.append(tex) or
+                        __import__("compass.outputs.resume_pdf", fromlist=["x"]).PdfResult(
+                            tex.with_suffix(".pdf"), 1))
+    assert cli.main(["pdf", "resume/tailored/a.tex"]) == 0 and made == [(tailored / "a.tex").resolve()]
+    for bad in ("resume/main.tex", "resume/tailored/a.txt", "../elsewhere/a.tex"):
+        assert cli.main(["pdf", bad]) == 1
+    assert "inside resume/tailored" in capsys.readouterr().err
+    assert len(made) == 1

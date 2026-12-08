@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from .models import Event, Job, Task
+from .models import ApplicationEvent, Event, Job, Task
 
 DEMO_TZ = ZoneInfo("America/Chicago")
 DEMO_TODAY = datetime(2026, 11, 30, 7, 0, tzinfo=DEMO_TZ)  # a Monday
@@ -226,3 +226,20 @@ DEMO_TAILORING = {
     "projects": ["e2"],
     "skills": [{"id": "s1", "items": ["Python", "SQL", "JavaScript"]}],
 }
+
+
+def demo_applications() -> list[ApplicationEvent]:
+    """Made-up applications as of DEMO_TODAY: one needs a follow-up, one is new this week."""
+    def step(job: str, company: str, title: str, status: str, day: int, **more) -> ApplicationEvent:
+        return ApplicationEvent(job_id=f"job:demo:{job}", company=company, title=title,
+                                url=f"https://example.com/jobs/{job}", status=status,
+                                happened_on=date(2026, 11, day), **more)
+
+    return [
+        step("a1", "Northwind Labs", "Software Engineering Intern", "applied", 18,
+             resume_file="resume_northwindlabs.pdf"),
+        step("a2", "Contoso", "Data Science Intern", "applied", 25),
+        step("a3", "Fabrikam Robotics", "Embedded Intern", "applied", 10),
+        step("a3", "Fabrikam Robotics", "Embedded Intern", "interview", 24, note="Phone screen set"),
+        step("a4", "Tailspin", "Platform Intern", "saved", 29),
+    ]

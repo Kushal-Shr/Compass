@@ -23,7 +23,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from .. import views
 from ..config import Config, Profile
-from ..models import Block, Task
+from ..models import STATUSES, Block, Task
 from ..orchestrator import log_job_find
 from ..store import Store
 
@@ -133,6 +133,30 @@ def build_server(store: Store, config: Config, clock: Callable[[], datetime],
     async def list_courses() -> str:
         """Course names exactly as Compass stores them. Use one as the `course` argument."""
         return _json({"courses": [_text(c) for c in views.courses(store)]})
+
+    @server.tool(structured_output=False)
+    async def get_applications(status: str | None = None) -> str:
+        """The internships the user is tracking: where each stands, when they applied and which
+        follow-ups are due. `status` (saved, applied, interview, offer, rejected or withdrawn)
+        narrows the list. Read-only: only the user records changes."""
+        if status is not None and status not in STATUSES:
+            raise ToolError(f"status is one of {', '.join(STATUSES)}.")
+        found = views.applications(store, config, clock())
+
+        def item(a) -> dict:
+            out = {"job_id": a.job_id, "company": _text(a.company), "title": _text(a.title),
+                   "status": a.status,
+                   "applied": _day(a.applied_on) if a.applied_on else None,
+                   "updated": _day(a.updated_on),
+                   "follow_up": _day(a.follow_up_on) if a.follow_up_on else None}
+            if a.note:
+                out["note"] = _text(a.note)
+            return out
+
+        return _json({
+            "applied_this_week": found.applied_this_week,
+            "follow_ups_due": [item(a) for a in found.follow_ups],
+            "applications": [item(a) for a in found.applications if status in (None, a.status)]})
 
     @server.tool(structured_output=False)
     async def log_progress(task_id: str, minutes: int, note: str = "") -> str:

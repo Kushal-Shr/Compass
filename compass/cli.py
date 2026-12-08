@@ -35,18 +35,22 @@ from .connectors.jobs_ats import AtsJobsSource
 from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
 from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
-from .demo import DEMO_DESCRIPTION, DEMO_JOB, DEMO_RESUME, DEMO_TODAY
+from .demo import (
+    DEMO_DESCRIPTION, DEMO_JOB, DEMO_RESUME, DEMO_TODAY, demo_applications,
+)
 from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection, source_stats
-from .models import Job
+from .models import STATUSES, Application, Job
 from .orchestrator import (
     BriefCheck, JobSearch, SourceFailed, build_sources, check_brief, fetch_jobs, find_internships,
     merge_job_finds, morning, refresh, save_cover, save_description, save_tailored, scout_listings,
+    track_application,
 )
-from .outputs.brief import FLAG_TEXT, day_label
+from .outputs.brief import FLAG_TEXT, application_summary, day_label, follow_up_line
 from .outputs.cover_pdf import compile_letter
 from .outputs.resume_pdf import PdfError, compile_pdf
 from .store import Store
 from .sync import SyncError, SyncResult, restore, save, sync
+from .views import applications as applications_view
 from .views import DUE_SOON_DAYS
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
@@ -54,6 +58,14 @@ DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real on
 DEMO_PROFILE = "profile.example.yaml"      # made-up, so --demo never reads the real profile
 STARTUP_SYNC_TIMEOUT = 15  # seconds per git command: Claude Desktop is waiting for the server
 LOG_SYNC_TIMEOUT = 15      # the same for the upload after logging: someone is waiting
+
+
+def _demo_memory() -> Store:
+    """An in-memory database for --demo, holding the made-up applications."""
+    store = Store(":memory:")
+    for event in demo_applications():
+        store.add_application_event(event, DEMO_TODAY)
+    return store
 
 
 class Run(NamedTuple):
@@ -69,7 +81,7 @@ def _setup(args: argparse.Namespace) -> Run:
     """Demo: fake data in memory at DEMO_TODAY. Real: configured sources, compass.db, the clock."""
     config = load_config()
     if args.demo:
-        return Run([DemoSource()], Store(":memory:"), config, DEMO_TODAY, [], True)
+        return Run([DemoSource()], _demo_memory(), config, DEMO_TODAY, [], True)
     sources, notes = build_sources(config, load_env())
     return Run(sources, Store(DB_PATH), config, datetime.now(config.tz), notes, False)
 
@@ -775,7 +787,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     share = None
     if args.demo:
         # Fake data in memory, planned at DEMO_TODAY, so there's a plan to serve.
-        store, clock = Store(":memory:"), lambda: DEMO_TODAY
+        store, clock = _demo_memory(), lambda: DEMO_TODAY
         refresh([DemoSource()], store, config, DEMO_TODAY)
         fetch_jobs(demo_github_source(), demo_ats_source, store, config, DEMO_TODAY)
     else:
@@ -919,7 +931,7 @@ def _cmd_state(args: argparse.Namespace) -> int:
 
 def _demo_store(config: Config) -> Store:
     """The morning run on fake data, in memory: a plan and an internship list to show."""
-    run = Run([DemoSource()], Store(":memory:"), config, DEMO_TODAY, [], True)
+    run = Run([DemoSource()], _demo_memory(), config, DEMO_TODAY, [], True)
     refresh(run.sources, run.store, config, run.now)
     jobs, _ = _job_search(run, None)
     if jobs is not None:
@@ -951,6 +963,87 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
         dashboard.serve(dashboard.build_app(open_store, config, clock), args.port)
     except KeyboardInterrupt:
         pass
+    return 0
+
+
+def _date_arg(text: str) -> date:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"a date as YYYY-MM-DD, not {text!r}") from None
+
+
+def _application_line(a: Application) -> str:
+    parts = [f"applied {day_label(a.applied_on)}" if a.applied_on else
+             f"{a.status} {day_label(a.updated_on)}"]
+    if a.follow_up_on:
+        parts.append(f"follow up {day_label(a.follow_up_on)}")
+    parts += [f for f in (a.resume_file, a.cover_file) if f]
+    return " · ".join(parts) + (f'\n      "{a.note}"' if a.note else "")
+
+
+def _cmd_track(args: argparse.Namespace) -> int:
+    """`save`, `apply` and `status`: record one step of an application. Nothing is submitted."""
+    config = load_config()
+    via = args.command
+    status = {"save": "saved", "apply": "applied"}.get(via) or args.status
+    if args.demo:
+        store, now = _demo_memory(), DEMO_TODAY
+        store.upsert_job(DEMO_JOB, now)
+        ref = args.job_id or DEMO_JOB.id
+    else:
+        store, now = Store(DB_PATH), datetime.now(config.tz)
+        ref = args.job_id
+        if not ref:
+            print(f"Usage: compass {via} <job-id or link> (`compass jobs` shows the IDs).",
+                  file=sys.stderr)
+            return 1
+    try:
+        name = load_profile(DEMO_PROFILE if args.demo else "profile.yaml").resume_name
+    except (OSError, ValueError, yaml.YAMLError):
+        name = "resume"
+    try:
+        app = track_application(
+            store, ref, status, now, now.date(), via=via, note=" ".join(args.note or []),
+            happened_on=getattr(args, "date", None),
+            follow_up_on=getattr(args, "follow_up", None),
+            resume_file=getattr(args, "resume", None) or "",
+            cover_file=getattr(args, "cover", None) or "",
+            folder=None if args.demo else Path("resume"), resume_name=name)
+    except (KeyError, ValueError) as exc:
+        print(f"Nothing recorded. {exc.args[0] if exc.args else exc}", file=sys.stderr)
+        return 1
+    print(f"{app.status.capitalize()}: {app.company} — {app.title}\n  {_application_line(app)}")
+    if args.demo:
+        print("Nothing kept (demo).")
+    elif config.sync.repo:
+        print("Run `compass sync` for the morning brief on GitHub to see it.")
+    return 0
+
+
+def _cmd_applications(args: argparse.Namespace) -> int:
+    """What's tracked, by stage, with follow-ups that are due. Reads only."""
+    config = load_config()
+    if args.demo:
+        store, now = _demo_memory(), DEMO_TODAY
+    else:
+        store, now = Store(DB_PATH), datetime.now(config.tz)
+    found = applications_view(store, config, now)
+    if not found.applications:
+        print("No applications tracked yet. `compass save <job-id>` or `compass apply <job-id>`.")
+        return 0
+    print("\n".join(application_summary(found)))
+    if found.follow_ups:
+        print("\nFollow up:")
+        for a in found.follow_ups:
+            print(f"  - {follow_up_line(a, now.astimezone(config.tz).date())}")
+    for status in STATUSES:
+        rows = [a for a in found.applications
+                if a.status == status and (args.status in (None, status))]
+        if rows:
+            print(f"\n{status.capitalize()} ({len(rows)})")
+            for a in rows:
+                print(f"  {a.company} — {a.title}\n    {_application_line(a)}\n    id: {a.job_id}")
     return 0
 
 
@@ -1035,6 +1128,25 @@ def build_parser() -> argparse.ArgumentParser:
     state = add("state", "for the scheduled run: fetch or upload the shared database", _cmd_state)
     state.add_argument("action", choices=["restore", "save"])
     state.add_argument("--log", help="with save: a log file to upload as logs/last-run.log")
+    for name, help_text in (("save", "remember a job to apply to"),
+                            ("apply", "record that you applied (you submit; Compass never does)"),
+                            ("status", "record what happened with an application")):
+        track = add(name, help_text, _cmd_track)
+        track.set_defaults(command=name)
+        track.add_argument("job_id", nargs="?", help="the job's ID or link")
+        if name == "status":
+            track.add_argument("status", choices=STATUSES)
+        track.add_argument("--note", nargs="+", help="anything to remember")
+        if name != "save":
+            track.add_argument("--date", type=_date_arg, help="when it happened (default today)")
+            track.add_argument("--follow-up", type=_date_arg,
+                               help="when to follow up (default: 10 days after applying)")
+        if name == "apply":
+            track.add_argument("--resume", metavar="FILE",
+                               help="the PDF sent, from resume/tailored/ (default: this company's)")
+            track.add_argument("--cover", metavar="FILE", help="the cover letter sent, likewise")
+    tracked = add("applications", "list tracked applications and follow-ups", _cmd_applications)
+    tracked.add_argument("--status", choices=STATUSES)
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)

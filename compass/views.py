@@ -10,6 +10,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from .config import Config, Profile
+from .engine.applications import ApplicationsView, view as applications_view
 from .engine.jobs import DEFAULT_HOURS, dedupe, filter_jobs, find_to_job
 from .engine.warnings import Warning, check
 from .models import DayPlan, Internships, Task
@@ -105,6 +106,11 @@ def today_plan(store: Store, config: Config, now: datetime,
 def today_internships(store: Store, config: Config, now: datetime) -> Internships | None:
     """The list the last run saved today, or None. Never searches or re-picks."""
     return store.get_internships(now.astimezone(config.tz).date())
+
+
+def applications(store: Store, config: Config, now: datetime) -> ApplicationsView:
+    """Where every tracked application stands and which follow-ups are due today."""
+    return applications_view(store.get_application_events(), now.astimezone(config.tz).date())
 
 
 def upcoming(store: Store, config: Config, now: datetime, days: int = 7,

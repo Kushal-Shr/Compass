@@ -25,9 +25,11 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .. import views
 from ..config import Config
 from ..engine.jobs import group_by_age
-from ..models import Block, Job, Task
+from ..models import STATUSES, Block, Job, Task
 from ..store import Store
-from .brief import FLAG_TEXT, day_label, due_groups, duration, job_status, work_left
+from .brief import (
+    FLAG_TEXT, application_summary, day_label, due_groups, duration, job_status, work_left,
+)
 
 HOST = "127.0.0.1"  # never configurable: there's no login
 PORT = 8765
@@ -169,6 +171,41 @@ def _internships(store: Store, config: Config, now: datetime) -> str:
     return _section("internships", "Internships", body)
 
 
+def _link(url: str, label: str) -> str:
+    if not url.lower().startswith(("https://", "http://")):  # never javascript: or the like
+        return ""
+    return f' · <a href="{escape(url)}" target="_blank" rel="noopener noreferrer">{label}</a>'
+
+
+def _applications(store: Store, config: Config, now: datetime) -> str:
+    found = views.applications(store, config, now)
+    if not found.applications:
+        return _section("applications", "Applications", [_note(
+            "None tracked yet. Run: compass apply <job-id>")])
+    today = now.astimezone(config.tz).date()
+    body = [_note(line) for line in application_summary(found)]
+    for status in STATUSES:
+        rows = [a for a in found.applications if a.status == status]
+        if not rows:
+            continue
+        body.append(f"<h3>{escape(status.capitalize())}</h3>\n<ul class=\"jobs\">")
+        for a in rows:
+            when = (f"applied {day_label(a.applied_on)}" if a.applied_on
+                    else f"{a.status} {day_label(a.updated_on)}")
+            follow = ""
+            if a.follow_up_on:
+                due = a.follow_up_on <= today
+                css = "flag" if due else "dim"
+                word = "follow up now" if due else f"follow up {day_label(a.follow_up_on)}"
+                follow = f' · <span class="{css}">{escape(word)}</span>'
+            files = "".join(f" · {escape(f)}" for f in (a.resume_file, a.cover_file) if f)
+            note = f'<span class="reason">{escape(a.note)}</span>' if a.note else ""
+            body.append(f"<li><strong>{escape(a.company)}</strong>: {escape(a.title)} · "
+                        f"{escape(when)}{follow}{files}{_link(a.url, 'posting')}{note}</li>")
+        body.append("</ul>")
+    return _section("applications", "Applications", body)
+
+
 def render_page(store: Store, config: Config, now: datetime) -> str:
     local = now.astimezone(config.tz)
     plan = views.today_plan(store, config, now)
@@ -177,6 +214,7 @@ def render_page(store: Store, config: Config, now: datetime) -> str:
         _today(plan, config, now),
         _due(upcoming.tasks, config, now),
         _warnings([w.message for w in upcoming.warnings]),
+        _applications(store, config, now),
         _internships(store, config, now),
     ]
     return "\n".join([

@@ -242,6 +242,7 @@ def test_a_database_from_before_this_step_gains_the_table(tmp_path):
     path = str(tmp_path / "old.db")
     store = Store(path)
     store.db.executescript(
-        "DROP TABLE internship_lists; DROP TABLE job_finds; PRAGMA user_version = 9;")
+        "DROP TABLE internship_lists; DROP TABLE job_finds; DROP TABLE application_events;"
+        "PRAGMA user_version = 9;")
     store.db.close()
     assert Store(path).get_internships(NOW.date()) is None

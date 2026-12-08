@@ -29,10 +29,13 @@ from .engine.jobs import (
 from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
 from .engine.warnings import Warning, check
-from .models import Change, DayPlan, Event, Internships, Job, JobBoard, Task
+from .engine.applications import ApplicationsView, fold, refusal
+from .models import (
+    Application, ApplicationEvent, Change, DayPlan, Event, Internships, Job, JobBoard, Task,
+)
 from .outputs.brief import BriefData, not_listed, render_template, save_brief
 from .store import Store
-from .views import DUE_SOON_DAYS, due_soon
+from .views import DUE_SOON_DAYS, applications as views_applications, due_soon
 
 FETCH_PAST_DAYS = 7    # fetch a week back, so recently overdue work is seen
 FETCH_AHEAD_DAYS = 14
@@ -254,12 +257,13 @@ def _plan_day(results: list[SourceResult], store: Store, config: Config, now: da
 
 def brief_data(r: Refresh, config: Config, now: datetime,
                internships: Internships | None = None,
-               job_errors: Sequence[str] = ()) -> BriefData:
+               job_errors: Sequence[str] = (),
+               applications: ApplicationsView | None = None) -> BriefData:
     return BriefData(
         date=r.plan.date, now=now, timezone=config.timezone, plan=r.plan,
         due=due_soon(r.tasks, now), changes=r.changes, warnings=r.warnings,
         errors=r.errors + list(job_errors), notes=r.notes,
-        titles={t.id: t.title for t in r.tasks}, jobs=internships,
+        titles={t.id: t.title for t in r.tasks}, jobs=internships, applications=applications,
     )
 
 
@@ -339,7 +343,8 @@ def morning(sources: Sequence[Source], store: Store, config: Config, now: dateti
                     job_errors = [f"internships ({_error_text(exc)})"]
             results = fetching.result()
         r = _plan_day(results, store, config, now, notes)
-        data = brief_data(r, config, now, internships, job_errors)
+        data = brief_data(r, config, now, internships, job_errors,
+                          views_applications(store, config, now))
         if llm is not None:
             progress("Writing the brief...")
         written = write_brief(data, llm) if llm is not None else None
@@ -356,6 +361,66 @@ def morning(sources: Sequence[Source], store: Store, config: Config, now: dateti
     info = [f"writer ({written.note})"] if written and written.by == "claude" and written.note else []
     finish("partial" if problems else "ok", "; ".join(problems + info))
     return path
+
+
+def company_slug(job: Job) -> str:
+    """The company as it appears in tailored file names: lowercase letters and digits only."""
+    return re.sub(r"[^a-z0-9]+", "", job.company.lower())[:40] or "job"
+
+
+def find_tailored(folder: Path, job: Job, resume_name: str = "resume") -> tuple[str, str]:
+    """The newest tailored resume PDF and cover letter PDF for this job's company in
+    `folder`/tailored/ (file names, "" if none). Names are `<name>_<company>[_N].pdf`."""
+    def newest(stem: str) -> str:
+        pattern = re.compile(rf"{re.escape(stem)}_{company_slug(job)}(_\d+)?\.pdf")
+        files = [f for f in (folder / "tailored").glob("*.pdf") if pattern.fullmatch(f.name)]
+        return max(files, key=lambda f: (f.stat().st_mtime, f.name)).name if files else ""
+
+    return newest(resume_name), newest(cover_name(resume_name))
+
+
+def track_application(store: Store, ref: str, status: str, now: datetime, today: date,
+                      via: str = "status", happened_on: date | None = None, note: str = "",
+                      resume_file: str = "", cover_file: str = "",
+                      follow_up_on: date | None = None, folder: Path | None = None,
+                      resume_name: str = "resume") -> Application:
+    """Record one step of an application (D5: a new row, nothing edited) and return where it
+    stands now. `ref` is a saved listing's ID or link, or the ID of a tracked application.
+    `via` is "save", "apply" or "status". With `folder`, an apply with no files named picks up
+    the tailored PDFs made for that company. Raises KeyError for an unknown job and ValueError
+    for a step that can't be recorded; nothing is written then."""
+    merge_job_finds(store)
+    events = store.get_application_events()
+    job = next((j for j in store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+                if ref in (j.id, j.url)), None)
+    if job is None:
+        known = next((e for e in reversed(events) if ref in (e.job_id, e.url)), None)
+        if known is None:
+            raise KeyError(f"No saved listing with the ID or link {ref!r}. `compass jobs` shows "
+                           "them.")
+        job = Job(id=known.job_id, source="tracked", company=known.company, title=known.title,
+                  url=known.url)
+    mine = [a for a in fold(events) if a.job_id == job.id]
+    why = refusal(mine[0].status if mine else None, status, via)
+    if why:
+        raise ValueError(why)
+    day = happened_on or today
+    if day > today:
+        raise ValueError(f"{day} is in the future.")
+    if follow_up_on is not None and follow_up_on < day:
+        raise ValueError(f"The follow-up date {follow_up_on} is before {day}.")
+    for label, name in (("resume", resume_file), ("cover letter", cover_file)):
+        if name and (Path(name).name != name or folder is None
+                     or not (folder / "tailored" / name).is_file()):
+            raise ValueError(f"No {label} file named {name!r} in resume/tailored/.")
+    if via == "apply" and folder is not None and not (resume_file and cover_file):
+        found = find_tailored(folder, job, resume_name)
+        resume_file, cover_file = resume_file or found[0], cover_file or found[1]
+    store.add_application_event(ApplicationEvent(
+        job_id=job.id, company=job.company, title=job.title, url=job.url, status=status,
+        happened_on=day, note=" ".join(note.split())[:500], resume_file=resume_file,
+        cover_file=cover_file, follow_up_on=follow_up_on), now)
+    return next(a for a in fold(store.get_application_events()) if a.job_id == job.id)
 
 
 def tailored_slug(job: Job) -> str:
@@ -384,7 +449,7 @@ def save_cover(folder: Path, job: Job, text: str, resume_name: str = "resume") -
     """Write a cover letter into `folder`/tailored/ as `<name>_<company>.md`. Never overwrites."""
     out = folder / "tailored"
     out.mkdir(parents=True, exist_ok=True)
-    company = re.sub(r"[^a-z0-9]+", "", job.company.lower())[:40] or "job"
+    company = company_slug(job)
     slug, n = f"{cover_name(resume_name)}_{company}", 1
     while True:
         path = out / (f"{slug}.md" if n == 1 else f"{slug}_{n}.md")
@@ -401,7 +466,7 @@ def save_tailored(folder: Path, job: Job, tex: str, name: str = "resume") -> Pat
     copy is never overwritten: a second job at the same company gets `_2`."""
     out = folder / "tailored"
     out.mkdir(parents=True, exist_ok=True)
-    company = re.sub(r"[^a-z0-9]+", "", job.company.lower())[:40] or "job"
+    company = company_slug(job)
     slug, n = f"{name}_{company}", 1
     while True:
         path = out / (f"{slug}.tex" if n == 1 else f"{slug}_{n}.tex")

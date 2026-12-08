@@ -230,7 +230,7 @@ def test_get_job_hunt_returns_no_other_profile_fields():
     failed, text = call(server(demo_store()), "get_job_hunt")
     assert not failed
     assert set(json.loads(text)) == {
-        "roles", "locations", "season", "country", "today", "oldest_posted_date_accepted",
+        "roles", "locations", "season", "looking_for", "country", "today", "oldest_posted_date_accepted",
         "already_covered", "known_listings", "known_listings_not_shown"}
     private = [PROFILE.graduation, PROFILE.work_authorization, *PROFILE.skills,
                *PROFILE.experience]

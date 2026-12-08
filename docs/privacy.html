@@ -57,12 +57,27 @@ sign-in token remain until the user deletes them. Access can be withdrawn at any
 <a href="https://myaccount.google.com/permissions">Google Account permissions page</a>; Compass
 then can't read the calendar any more.</p>
 
-<h2>Resume</h2>
+<h2>Resume and cover letters</h2>
+<p>When the user asks Compass to write a cover letter, it sends the same resume entries, the
+job description, the profile's target roles, skills, experience and season (never the
+graduation date, work authorization or name) and, if the user wrote it, a notes file of their own
+stories and voice. Cover letter drafts stay on the user's own
+computer.</p>
 <p>When the user asks Compass to tailor their resume to a job, it sends the resume's experience,
 project, competition and skill entries (including roles, employers, dates and places) and the job
-description to Anthropic's API. The contact block, the document's setup and sections without
+description to Anthropic's API. Unless the user supplies the description in a file, Compass
+downloads the job's public web page to read it; that request carries no personal data. The contact block, the document's setup and sections without
 bullet points, such as education, aren't sent. The resume files and tailored copies stay on the
 user's own computer and aren't part of scheduled runs.</p>
+
+<h2>Job applications</h2>
+<p>Applications the user records (company, job title, status, dates, notes and the names of the
+files sent) are stored with Compass's other data, including the private storage used by scheduled
+runs. They are sent to Claude only when the user asks about them in the Claude app with Compass
+connected. Compass never submits an application.</p>
+<p>When the user asks Claude to help fill in one application, the job, its link, the names of the
+tailored files and the contact details the user chose for this (name, email, phone, city and
+links) are given to Claude. The user reviews the form and submits it.</p>
 
 <h2>Contact</h2>
 <p>Questions can be raised on the

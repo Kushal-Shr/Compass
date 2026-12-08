@@ -8,7 +8,8 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .models import (
-    Block, Change, DayPlan, Event, Internships, Job, JobBoard, JobFind, Task,
+    STATUSES, ApplicationEvent, Block, Change, DayPlan, Event, Internships, Job, JobBoard,
+    JobFind, Task,
 )
 
 # Version 0. Never edit: later changes go in MIGRATIONS.
@@ -103,13 +104,23 @@ MIGRATIONS = [
       url TEXT NOT NULL, posted_at TEXT NOT NULL, found_at TEXT NOT NULL
     );
     """,
+    # 12 (step 4.8, D5): applications as append-only events. The current status is the latest.
+    """
+    CREATE TABLE application_events (
+      id TEXT PRIMARY KEY, job_id TEXT NOT NULL, company TEXT NOT NULL, title TEXT NOT NULL,
+      url TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, happened_on TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '', resume_file TEXT NOT NULL DEFAULT '',
+      cover_file TEXT NOT NULL DEFAULT '', follow_up_on TEXT, created_at TEXT NOT NULL
+    );
+    CREATE INDEX application_events_job ON application_events (job_id);
+    """,
 ]
 
 PROGRESS_MINUTES = (1, 600)  # one entry: at least a minute, at most ten hours
 
 # Tables of things the user typed (D5): append-only rows with a UUID `id`. Sync only ever adds to
 # them. Every other table is derived and can be replaced. A new user table must be listed here.
-USER_TABLES = ("progress", "estimate_overrides", "job_finds")
+USER_TABLES = ("progress", "estimate_overrides", "job_finds", "application_events")
 
 # Task fields compared for change detection.
 TRACKED = ("title", "due", "points", "submitted")
@@ -489,6 +500,32 @@ class Store:
         return [JobFind(id=r["id"], company=r["company"], title=r["title"],
                         location=r["location"], url=r["url"], posted_at=_dt(r["posted_at"]),
                         found_at=_dt(r["found_at"])) for r in rows]
+
+    def add_application_event(self, event: ApplicationEvent, now: datetime) -> str:
+        """Append one step of an application under a new ID, recorded at `now`. Returns the ID."""
+        if event.status not in STATUSES:
+            raise ValueError(f"unknown status: {event.status!r}")
+        row_id = str(uuid.uuid4())
+        with self.db:
+            self.db.execute(
+                "INSERT INTO application_events (id, job_id, company, title, url, status,"
+                " happened_on, note, resume_file, cover_file, follow_up_on, created_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (row_id, event.job_id, event.company, event.title, event.url, event.status,
+                 event.happened_on.isoformat(), event.note, event.resume_file, event.cover_file,
+                 event.follow_up_on.isoformat() if event.follow_up_on else None, _iso(now)))
+        return row_id
+
+    def get_application_events(self) -> list[ApplicationEvent]:
+        """Every event, in the order they happened (then the order they were recorded)."""
+        rows = self.db.execute("SELECT * FROM application_events"
+                               " ORDER BY happened_on, created_at, rowid")
+        return [ApplicationEvent(
+            id=r["id"], job_id=r["job_id"], company=r["company"], title=r["title"], url=r["url"],
+            status=r["status"], happened_on=date.fromisoformat(r["happened_on"]), note=r["note"],
+            resume_file=r["resume_file"], cover_file=r["cover_file"],
+            follow_up_on=date.fromisoformat(r["follow_up_on"]) if r["follow_up_on"] else None,
+            created_at=_dt(r["created_at"])) for r in rows]
 
     def add_job_boards(self, boards: list[JobBoard], now: datetime) -> int:
         """Add boards that aren't known yet. Known ones are left as they are. Returns how many."""

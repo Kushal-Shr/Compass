@@ -10,11 +10,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
 from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import ValidationError
@@ -22,25 +24,33 @@ from pydantic import ValidationError
 from .agents.demo_llm import DemoLLM
 from .agents.llm import LLM, LLMError
 from .agents.scout import select_daily
+from .agents.cover import AGENT as COVER_AGENT, BEST_AGENT, Recipient, draft
 from .agents.tailor import TailorError, tailor
 from .config import Config, Profile, load_config, load_env, load_profile
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, RefreshLogin, google_credentials
 from .connectors import resume
+from .connectors.job_description import DescriptionError, fetch_description
 from .connectors.jobs_ats import AtsJobsSource
 from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
 from .connectors.demo import DemoSource, demo_ats_source, demo_github_source
-from .demo import DEMO_DESCRIPTION, DEMO_JOB, DEMO_RESUME, DEMO_TODAY
+from .demo import (
+    DEMO_DESCRIPTION, DEMO_JOB, DEMO_RESUME, DEMO_TODAY, demo_applications,
+)
 from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection, source_stats
-from .models import Job
+from .models import STATUSES, Application, Job
 from .orchestrator import (
     BriefCheck, JobSearch, SourceFailed, build_sources, check_brief, fetch_jobs, find_internships,
-    merge_job_finds, morning, refresh, save_tailored, scout_listings,
+    merge_job_finds, morning, refresh, save_cover, save_description, save_tailored, scout_listings,
+    track_application, application_kit, kit_text, save_kit,
 )
-from .outputs.brief import FLAG_TEXT, day_label
+from .outputs.brief import FLAG_TEXT, application_summary, day_label, follow_up_line
+from .outputs.cover_pdf import compile_letter
+from .outputs.resume_pdf import PdfError, compile_pdf
 from .store import Store
 from .sync import SyncError, SyncResult, restore, save, sync
+from .views import applications as applications_view
 from .views import DUE_SOON_DAYS
 
 DB_PATH = "compass.db"   # git-ignored (*.db)
@@ -48,6 +58,14 @@ DEMO_BRIEF_DIR = Path("briefs") / "demo"  # keeps demo briefs apart from real on
 DEMO_PROFILE = "profile.example.yaml"      # made-up, so --demo never reads the real profile
 STARTUP_SYNC_TIMEOUT = 15  # seconds per git command: Claude Desktop is waiting for the server
 LOG_SYNC_TIMEOUT = 15      # the same for the upload after logging: someone is waiting
+
+
+def _demo_memory() -> Store:
+    """An in-memory database for --demo, holding the made-up applications."""
+    store = Store(":memory:")
+    for event in demo_applications():
+        store.add_application_event(event, DEMO_TODAY)
+    return store
 
 
 class Run(NamedTuple):
@@ -63,7 +81,7 @@ def _setup(args: argparse.Namespace) -> Run:
     """Demo: fake data in memory at DEMO_TODAY. Real: configured sources, compass.db, the clock."""
     config = load_config()
     if args.demo:
-        return Run([DemoSource()], Store(":memory:"), config, DEMO_TODAY, [], True)
+        return Run([DemoSource()], _demo_memory(), config, DEMO_TODAY, [], True)
     sources, notes = build_sources(config, load_env())
     return Run(sources, Store(DB_PATH), config, datetime.now(config.tz), notes, False)
 
@@ -76,13 +94,26 @@ def _report(r) -> None:
         print(f"Source failed: {error}", file=sys.stderr)
 
 
-def _job_sources(config: Config, now: datetime,
-                 demo: bool) -> tuple[Source, Callable[..., AtsJobsSource]]:
-    """The internship lists, and a builder for the source that checks company boards."""
+def _kinds_wanted(now: datetime, demo: bool) -> list[str]:
+    """What the profile looks for on that day. Internships if there's no usable profile."""
+    try:
+        return load_profile(DEMO_PROFILE if demo else "profile.yaml").on(now.date()).kinds
+    except (OSError, ValueError, yaml.YAMLError):
+        return ["internship"]
+
+
+def _job_sources(config: Config, now: datetime, demo: bool,
+                 kinds: list[str]) -> tuple[Source, Callable[..., AtsJobsSource]]:
+    """The public lists for the kinds wanted, and a builder for the source that checks company
+    boards."""
     if demo:
         return demo_github_source(), demo_ats_source
-    return (GitHubJobsSource(config.jobs.github_repos, config.tz, now),
-            lambda due: AtsJobsSource(due, config.tz, max_boards=config.jobs.max_boards_per_run))
+    return (GitHubJobsSource(config.jobs.github_repos if "internship" in kinds else [],
+                             config.tz, now,
+                             new_grad_repos=config.jobs.new_grad_repos if "new_grad" in kinds
+                             else []),
+            lambda due: AtsJobsSource(due, config.tz, max_boards=config.jobs.max_boards_per_run,
+                                      kinds=kinds))
 
 
 def _job_search(run: Run, llm: LLM | None) -> tuple[JobSearch | None, list[str]]:
@@ -99,7 +130,8 @@ def _job_search(run: Run, llm: LLM | None) -> tuple[JobSearch | None, list[str]]
     except (ValidationError, yaml.YAMLError):  # the error text would quote the profile
         return None, [f"internships not configured ({path} is invalid: compare it with "
                       "profile.example.yaml)"]
-    github, ats = _job_sources(run.config, run.now, run.demo)
+    github, ats = _job_sources(run.config, run.now, run.demo,
+                               profile.on(run.now.date()).kinds)
     # The demo's scores are made up, so it needs no account even for this step.
     return JobSearch(github, ats, profile, DemoLLM() if run.demo else llm), []
 
@@ -299,40 +331,70 @@ def _print_resume(folder: Path) -> int:
     return 0 if found else 1
 
 
+class JobInputs(NamedTuple):
+    job: Job
+    description: str
+    resume_tex: str
+    profile: Profile | None
+    llm: LLM | DemoLLM
+
+
+def _job_inputs(args: argparse.Namespace, config: Config, folder: Path,
+                command: str) -> JobInputs | None:
+    """What `tailor` and `cover` both need: the job, its description (a file or the job's page),
+    the resume's main file, the profile if there is one, and a way to ask Claude. Prints why and
+    returns None when something is missing."""
+    if args.demo:
+        return JobInputs(DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME, load_profile(DEMO_PROFILE),
+                         DemoLLM())
+    if not args.job_id:
+        print(f"Usage: compass {command} <job-id or link> [--description job.txt] (the job ID is "
+              "shown by `compass jobs`; without --description the job's page is read).",
+              file=sys.stderr)
+        return None
+    try:
+        description = (Path(args.description).read_text(encoding="utf-8")
+                       if args.description else None)
+        main = folder / resume.main_file(folder)
+        with main.open(encoding="utf-8", newline="") as file:
+            original = file.read()
+    except (OSError, UnicodeError, resume.ResumeError) as exc:
+        print(f"Couldn't read the input: {exc}", file=sys.stderr)
+        return None
+    store = Store(DB_PATH)
+    merge_job_finds(store)
+    saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    job = next((j for j in saved if args.job_id in (j.id, j.url)), None)
+    if job is None:
+        print(f"No saved listing with the ID or link {args.job_id!r}. `compass jobs` shows "
+              "them.", file=sys.stderr)
+        return None
+    if description is None:
+        print(f"Reading the job page at {urlsplit(job.url).hostname}...", file=sys.stderr)
+        try:
+            description = fetch_description(job.url)
+        except DescriptionError as exc:
+            print(exc, file=sys.stderr)
+            return None
+        kept = save_description(folder, job, description)
+        print(f"Read {len(description)} characters, saved as {kept}. It starts:\n"
+              + textwrap.indent(textwrap.shorten(description, 300), "  "), file=sys.stderr)
+    try:
+        profile = load_profile("profile.yaml")
+    except (OSError, ValueError, yaml.YAMLError):
+        profile = None
+    return JobInputs(job, description, original, profile,
+                     LLM(config, store, lambda: datetime.now(config.tz)))
+
+
 def _cmd_tailor(args: argparse.Namespace) -> int:
     """A copy of the resume aimed at one job. This calls Claude (not with --demo)."""
-    config = load_config()
     folder = Path("resume")
-    if args.demo:
-        job, description, original = DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME
-        profile, llm = load_profile(DEMO_PROFILE), DemoLLM()
-    else:
-        if not args.job_id or not args.description:
-            print("Usage: compass tailor <job-id or link> --description job.txt (the job ID is "
-                  "shown by `compass jobs`; paste the job description into the file).",
-                  file=sys.stderr)
-            return 1
-        try:
-            description = Path(args.description).read_text(encoding="utf-8")
-            main = folder / resume.main_file(folder)
-            with main.open(encoding="utf-8", newline="") as file:
-                original = file.read()
-        except (OSError, UnicodeError, resume.ResumeError) as exc:
-            print(f"Couldn't read the input: {exc}", file=sys.stderr)
-            return 1
-        store = Store(DB_PATH)
-        merge_job_finds(store)
-        saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
-        job = next((j for j in saved if args.job_id in (j.id, j.url)), None)
-        if job is None:
-            print(f"No saved listing with the ID or link {args.job_id!r}. `compass jobs` shows "
-                  "them.", file=sys.stderr)
-            return 1
-        try:
-            profile = load_profile("profile.yaml")
-        except (OSError, ValueError, yaml.YAMLError):
-            profile = None  # only helps recognise technology names
-        llm = LLM(config, store, lambda: datetime.now(config.tz))
+    inputs = _job_inputs(args, load_config(), folder, "tailor")
+    if inputs is None:
+        return 1
+    job, description, original, profile, llm = inputs
+    if not args.demo:
         print("Asking Claude for edits (this can take a minute)...", file=sys.stderr)
     try:
         result = tailor(job, description, original, profile, llm)
@@ -352,9 +414,107 @@ def _cmd_tailor(args: argparse.Namespace) -> int:
         print("\nThe copy would be the same as your resume.")
     if args.demo or args.dry_run:
         print("\nNothing written" + (" (demo)." if args.demo else " (dry run)."))
+        if args.pdf:
+            print("--pdf needs a written copy, so no PDF was made.")
         return 0
-    print(f"\nWrote {save_tailored(folder, job, result.tex)}. Read it before you use it.")
+    path = save_tailored(folder, job, result.tex, profile.resume_name if profile else "resume")
+    print(f"\nWrote {path}. Read it before you use it.")
+    return _make_pdf(path) if args.pdf else 0
+
+
+def _cmd_cover(args: argparse.Namespace) -> int:
+    """A cover letter draft for one job. This calls Claude (not with --demo)."""
+    folder = Path("resume")
+    config = load_config()
+    inputs = _job_inputs(args, config, folder, "cover")
+    if inputs is None:
+        return 1
+    job, description, original, profile, llm = inputs
+    if profile is not None:  # the season as it is today
+        profile = profile.on(DEMO_TODAY.date() if args.demo else datetime.now(config.tz).date())
+    if profile is None:
+        print("A cover letter needs profile.yaml (your skills and experience).", file=sys.stderr)
+        return 1
+    if not args.demo:
+        print(f"Asking Claude for a draft ({config.models[BEST_AGENT if args.best else COVER_AGENT]}"
+              "; this can take a minute)...", file=sys.stderr)
+    stories = ""
+    if not args.demo:
+        try:
+            stories = (folder / "stories.md").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            print("No resume/stories.md, so the letter has no personal stories. Add true ones "
+                  "there for a more personal letter.", file=sys.stderr)
+        except (OSError, UnicodeError) as exc:
+            print(f"Couldn't read resume/stories.md: {exc}", file=sys.stderr)
+            return 1
+    try:
+        today = DEMO_TODAY.date() if args.demo else datetime.now(config.tz).date()
+        to = [p.strip() for p in (args.to or "").split(",", 1)] + [""]
+        recipient = Recipient(to[0], to[1], args.to_email or "",
+                              tuple(a.strip() for a in (args.address or "").split(";")
+                                    if a.strip()))
+        cover = draft(job, description, original, profile, llm, best=args.best, stories=stories,
+                      today=today, recipient=recipient)
+    except (TailorError, LLMError) as exc:
+        print(f"The draft failed, nothing written: {exc}", file=sys.stderr)
+        return 1
+    print(f"{job.company}: {job.title}\n\n{cover.text}")
+    print(f"{cover.words} words.")
+    if cover.rewritten_for:
+        print("The first draft had problems, so Claude was asked again: "
+              + " ".join(cover.rewritten_for))
+    if cover.flags:
+        print(f"\n## Check before you use it ({len(cover.flags)})")
+        for flag in cover.flags:
+            print(f"- {flag}")
+    if not recipient.name:
+        print("\nAddressed to the hiring team. If the posting names a person, run again with "
+              "--to \"Name, Title\".")
+    print("\nCode checks numbers and names only. Read every sentence: each claim has to be true.")
+    if args.demo or args.dry_run:
+        print("\nNothing written" + (" (demo)." if args.demo else " (dry run)."))
+        if args.pdf:
+            print("--pdf needs a written letter, so no PDF was made.")
+        return 0
+    path = save_cover(folder, job, cover.text, profile.resume_name)
+    print(f"\nWrote {path}.")
+    return _make_pdf(path, original) if args.pdf else 0
+
+
+def _make_pdf(source: Path, resume_tex: str = "") -> int:
+    """Compile one tailored resume (`.tex`) or cover letter (`.md`, in the resume's look).
+    The source file stays whatever happens."""
+    print("Compiling the PDF (the first run can take a while)...", file=sys.stderr)
+    try:
+        made = compile_letter(source, resume_tex) if source.suffix == ".md" else compile_pdf(source)
+    except PdfError as exc:
+        print(f"No PDF made. The .tex is kept as it was.\n{exc}", file=sys.stderr)
+        return 1
+    print(f"Wrote {made.pdf}" + (f" ({made.pages} page{'s' * (made.pages != 1)})." if made.pages
+                                 else "."))
+    if made.pages > 1:
+        print(f"Warning: it is {made.pages} pages long. A resume should fit on one page.",
+              file=sys.stderr)
     return 0
+
+
+def _cmd_pdf(args: argparse.Namespace) -> int:
+    """A PDF of a tailored resume (.tex) or cover letter (.md) already in resume/tailored/, for
+    example after you edited it."""
+    source, folder = Path(args.file).resolve(), Path("resume/tailored").resolve()
+    if source.parent != folder or source.suffix not in (".tex", ".md"):
+        print("Give a .tex or .md file inside resume/tailored/.", file=sys.stderr)
+        return 1
+    if source.suffix == ".tex":
+        return _make_pdf(source)
+    try:
+        main = Path("resume") / resume.main_file(Path("resume"))
+        with main.open(encoding="utf-8", newline="") as file:
+            return _make_pdf(source, file.read())
+    except (OSError, UnicodeError, resume.ResumeError) as exc:
+        print(f"Couldn't read the main resume: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_jobs_check(args: argparse.Namespace) -> int:
@@ -371,7 +531,7 @@ def _cmd_jobs_check(args: argparse.Namespace) -> int:
     else:
         print("Add repos under jobs.github_repos in config.yaml first.", file=sys.stderr)
         return 1
-    github, ats = _job_sources(config, now, args.demo)
+    github, ats = _job_sources(config, now, args.demo, _kinds_wanted(now, args.demo))
     used: list[AtsJobsSource] = []  # kept for its per-board counts
 
     def boards(due):
@@ -498,7 +658,7 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
     else:
         now, store = datetime.now(config.tz), Store(DB_PATH)
     try:
-        profile = load_profile(DEMO_PROFILE if args.demo else "profile.yaml")
+        profile = load_profile(DEMO_PROFILE if args.demo else "profile.yaml").on(now.date())
     except FileNotFoundError:
         print("profile.yaml not found. Copy profile.example.yaml to profile.yaml and fill it in.",
               file=sys.stderr)
@@ -511,7 +671,8 @@ def _cmd_jobs(args: argparse.Namespace) -> int:
     unique = dedupe(saved)
     jobs = filter_jobs(unique, profile, now, args.since)
     window = f"{args.since} h" if args.since % 24 or args.since == 48 else f"{args.since // 24} d"
-    print(f"{len(jobs)} listings: US or US-remote, {profile.season}, posted within {window}. "
+    wanted = profile.active(now.date()).describe()
+    print(f"{len(jobs)} listings: US or US-remote, {wanted}, posted within {window}. "
           f"From {len(saved)} saved, {len(unique)} after removing duplicates.")
     left_out = Counter(rejection(j, profile, now, args.since) for j in unique)
     unknown = left_out["unknown location"]
@@ -643,7 +804,7 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     share = None
     if args.demo:
         # Fake data in memory, planned at DEMO_TODAY, so there's a plan to serve.
-        store, clock = Store(":memory:"), lambda: DEMO_TODAY
+        store, clock = _demo_memory(), lambda: DEMO_TODAY
         refresh([DemoSource()], store, config, DEMO_TODAY)
         fetch_jobs(demo_github_source(), demo_ats_source, store, config, DEMO_TODAY)
     else:
@@ -652,7 +813,8 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
         _pull_if_stale(store, config, clock())
         if config.sync.repo:
             share = lambda: _share(config)  # noqa: E731
-    build_server(store, config, clock, share, _hunt_profile(args.demo)).run()
+    build_server(store, config, clock, share, _hunt_profile(args.demo),
+                 resume_folder=None if args.demo else Path("resume")).run()
     return 0
 
 
@@ -787,7 +949,7 @@ def _cmd_state(args: argparse.Namespace) -> int:
 
 def _demo_store(config: Config) -> Store:
     """The morning run on fake data, in memory: a plan and an internship list to show."""
-    run = Run([DemoSource()], Store(":memory:"), config, DEMO_TODAY, [], True)
+    run = Run([DemoSource()], _demo_memory(), config, DEMO_TODAY, [], True)
     refresh(run.sources, run.store, config, run.now)
     jobs, _ = _job_search(run, None)
     if jobs is not None:
@@ -819,6 +981,122 @@ def _cmd_dashboard(args: argparse.Namespace) -> int:
         dashboard.serve(dashboard.build_app(open_store, config, clock), args.port)
     except KeyboardInterrupt:
         pass
+    return 0
+
+
+def _date_arg(text: str) -> date:
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"a date as YYYY-MM-DD, not {text!r}") from None
+
+
+def _application_line(a: Application) -> str:
+    parts = [f"applied {day_label(a.applied_on)}" if a.applied_on else
+             f"{a.status} {day_label(a.updated_on)}"]
+    if a.follow_up_on:
+        parts.append(f"follow up {day_label(a.follow_up_on)}")
+    parts += [f for f in (a.resume_file, a.cover_file) if f]
+    return " · ".join(parts) + (f'\n      "{a.note}"' if a.note else "")
+
+
+def _cmd_track(args: argparse.Namespace) -> int:
+    """`save`, `apply` and `status`: record one step of an application. Nothing is submitted."""
+    config = load_config()
+    via = args.command
+    status = {"save": "saved", "apply": "applied"}.get(via) or args.status
+    if args.demo:
+        store, now = _demo_memory(), DEMO_TODAY
+        store.upsert_job(DEMO_JOB, now)
+        ref = args.job_id or DEMO_JOB.id
+    else:
+        store, now = Store(DB_PATH), datetime.now(config.tz)
+        ref = args.job_id
+        if not ref:
+            print(f"Usage: compass {via} <job-id or link> (`compass jobs` shows the IDs).",
+                  file=sys.stderr)
+            return 1
+    try:
+        name = load_profile(DEMO_PROFILE if args.demo else "profile.yaml").resume_name
+    except (OSError, ValueError, yaml.YAMLError):
+        name = "resume"
+    try:
+        app = track_application(
+            store, ref, status, now, now.date(), via=via, note=" ".join(args.note or []),
+            happened_on=getattr(args, "date", None),
+            follow_up_on=getattr(args, "follow_up", None),
+            resume_file=getattr(args, "resume", None) or "",
+            cover_file=getattr(args, "cover", None) or "",
+            folder=None if args.demo else Path("resume"), resume_name=name)
+    except (KeyError, ValueError) as exc:
+        print(f"Nothing recorded. {exc.args[0] if exc.args else exc}", file=sys.stderr)
+        return 1
+    print(f"{app.status.capitalize()}: {app.company} — {app.title}\n  {_application_line(app)}")
+    if args.demo:
+        print("Nothing kept (demo).")
+    elif config.sync.repo:
+        print("Run `compass sync` for the morning brief on GitHub to see it.")
+    return 0
+
+
+def _cmd_kit(args: argparse.Namespace) -> int:
+    """The application kit as a file, for a chat that can't reach Compass. Submits nothing."""
+    config = load_config()
+    if args.demo:
+        store = _demo_memory()
+        store.upsert_job(DEMO_JOB, DEMO_TODAY)
+        ref = args.job_id or DEMO_JOB.id
+    else:
+        store, ref = Store(DB_PATH), args.job_id
+        if not ref:
+            print("Usage: compass kit <job-id or link> (`compass jobs` shows the IDs).",
+                  file=sys.stderr)
+            return 1
+    try:
+        profile = load_profile(DEMO_PROFILE if args.demo else "profile.yaml")
+    except (OSError, ValueError, yaml.YAMLError):
+        profile = None
+    try:
+        kit = application_kit(store, ref, profile, None if args.demo else Path("resume"))
+    except (KeyError, ValueError) as exc:
+        print(exc.args[0], file=sys.stderr)
+        return 1
+    text = kit_text(kit)
+    print(text)
+    if not kit.answers:
+        print("No answers set: add an `application:` section to profile.yaml (see "
+              "profile.example.yaml).", file=sys.stderr)
+    if args.demo:
+        print("Nothing written (demo).")
+        return 0
+    print(f"Wrote {save_kit(Path('resume'), kit, text)}. Attach it to the chat with "
+          "projects/apply-instructions.md.")
+    return 0
+
+
+def _cmd_applications(args: argparse.Namespace) -> int:
+    """What's tracked, by stage, with follow-ups that are due. Reads only."""
+    config = load_config()
+    if args.demo:
+        store, now = _demo_memory(), DEMO_TODAY
+    else:
+        store, now = Store(DB_PATH), datetime.now(config.tz)
+    found = applications_view(store, config, now)
+    if not found.applications:
+        print("No applications tracked yet. `compass save <job-id>` or `compass apply <job-id>`.")
+        return 0
+    print("\n".join(application_summary(found)))
+    if found.follow_ups:
+        print("\nFollow up:")
+        for a in found.follow_ups:
+            print(f"  - {follow_up_line(a, now.astimezone(config.tz).date())}")
+    for status in STATUSES:
+        rows = [a for a in found.applications
+                if a.status == status and (args.status in (None, status))]
+        if rows:
+            print(f"\n{status.capitalize()} ({len(rows)})")
+            for a in rows:
+                print(f"  {a.company} — {a.title}\n    {_application_line(a)}\n    id: {a.job_id}")
     return 0
 
 
@@ -869,8 +1147,25 @@ def build_parser() -> argparse.ArgumentParser:
         _cmd_resume_check)
     tail = add("tailor", "make a copy of your resume aimed at one job", _cmd_tailor)
     tail.add_argument("job_id", nargs="?", help="the job's ID or link, as `compass jobs` shows it")
-    tail.add_argument("--description", metavar="FILE", help="a text file with the job description")
+    tail.add_argument("--description", metavar="FILE",
+                      help="a text file with the job description (default: read the job's page)")
+    tail.add_argument("--pdf", action="store_true", help="also make a PDF of the copy (tectonic)")
     tail.add_argument("--dry-run", action="store_true", help="show the changes without writing")
+    cover = add("cover", "draft a cover letter for one job", _cmd_cover)
+    cover.add_argument("job_id", nargs="?", help="the job's ID or link, as `compass jobs` shows it")
+    cover.add_argument("--description", metavar="FILE",
+                       help="a text file with the job description (default: read the job's page)")
+    cover.add_argument("--to", metavar='"NAME, TITLE"',
+                       help="who the letter goes to, if the posting says (default: hiring team)")
+    cover.add_argument("--to-email", metavar="EMAIL", help="their email, for the address block")
+    cover.add_argument("--address", metavar="LINES",
+                       help="the company's address, lines separated by ';' (default: the job's "
+                            "location)")
+    cover.add_argument("--best", action="store_true", help="use the stronger model (costs more)")
+    cover.add_argument("--pdf", action="store_true", help="also make a PDF, in your resume's look")
+    cover.add_argument("--dry-run", action="store_true", help="show the draft without writing")
+    pdf = add("pdf", "make a PDF of a tailored resume or cover letter", _cmd_pdf)
+    pdf.add_argument("file", help="a .tex or .md file in resume/tailored/")
     gcheck = sub.add_parser("gcal-check", help="count Google Calendar events per day")
     gcheck.set_defaults(func=_cmd_gcal_check)
     lcheck = sub.add_parser("llm-check", help="make one tiny Claude call and show token counts")
@@ -886,6 +1181,27 @@ def build_parser() -> argparse.ArgumentParser:
     state = add("state", "for the scheduled run: fetch or upload the shared database", _cmd_state)
     state.add_argument("action", choices=["restore", "save"])
     state.add_argument("--log", help="with save: a log file to upload as logs/last-run.log")
+    for name, help_text in (("save", "remember a job to apply to"),
+                            ("apply", "record that you applied (you submit; Compass never does)"),
+                            ("status", "record what happened with an application")):
+        track = add(name, help_text, _cmd_track)
+        track.set_defaults(command=name)
+        track.add_argument("job_id", nargs="?", help="the job's ID or link")
+        if name == "status":
+            track.add_argument("status", choices=STATUSES)
+        track.add_argument("--note", nargs="+", help="anything to remember")
+        if name != "save":
+            track.add_argument("--date", type=_date_arg, help="when it happened (default today)")
+            track.add_argument("--follow-up", type=_date_arg,
+                               help="when to follow up (default: 10 days after applying)")
+        if name == "apply":
+            track.add_argument("--resume", metavar="FILE",
+                               help="the PDF sent, from resume/tailored/ (default: this company's)")
+            track.add_argument("--cover", metavar="FILE", help="the cover letter sent, likewise")
+    kit = add("kit", "write what a chat needs to fill one application", _cmd_kit)
+    kit.add_argument("job_id", nargs="?", help="the job's ID or link")
+    tracked = add("applications", "list tracked applications and follow-ups", _cmd_applications)
+    tracked.add_argument("--status", choices=STATUSES)
     est = add("estimate", "set your own estimate for a task", _cmd_estimate)
     est.add_argument("task_id")
     est.add_argument("minutes", type=int)

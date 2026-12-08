@@ -29,6 +29,8 @@ models:
   scout: claude-sonnet-5-5        # second pass: fit score and reason
   inbox: claude-haiku-5-5
   tailor: claude-sonnet-5-5       # resume edits for one job
+  cover: claude-sonnet-5-5        # cover letter draft
+  cover_best: claude-opus-5-5     # the same, with `compass cover --best`
 
 # Daily token budget per agent (input + output). A call is refused if today's use plus the
 # call's estimated input plus its max_tokens would go over.
@@ -38,6 +40,8 @@ budgets:
   scout: 300000
   inbox: 100000
   tailor: 100000
+  cover: 100000
+  cover_best: 100000
 
 jobs:
   # Public Summer 2027 internship lists on GitHub ("owner/name"), read from each README.
@@ -46,6 +50,10 @@ jobs:
     - vanshb03/Summer2027-Internships
     - speedyapply/2027-SWE-College-Jobs
     - speedyapply/2027-AI-College-Jobs
+  # New-grad full-time lists, read only once your profile's search includes new_grad.
+  new_grad_repos:
+    - SimplifyJobs/New-Grad-Positions
+    - vanshb03/New-Grad-2027
   # Company boards (Greenhouse, Lever) found in those lists' links. Checked in turns.
   max_boards_per_run: 150
   # The day's list takes the best listings scoring at least this (0-100), up to 20.

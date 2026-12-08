@@ -35,7 +35,7 @@ from ..config import Profile
 from ..models import Internships, Job, JobFind
 
 DEFAULT_HOURS = 48
-Reason = Literal["location", "unknown location", "season", "age"]
+Reason = Literal["location", "unknown location", "season", "kind", "age"]
 
 # --- normalising ----------------------------------------------------------------------------
 
@@ -153,6 +153,27 @@ def location_of(job: Job) -> Place:
     return "us" if "us" in found else "foreign" if "foreign" in found else "unknown"
 
 
+# --- internship or new grad -----------------------------------------------------------------
+
+NEW_GRAD = "new_grad"  # the flag a new-grad full-time listing carries; others are internships
+_INTERN_TITLE = re.compile(r"\bintern(ship)?s?\b", re.IGNORECASE)  # not "internal"
+_NEW_GRAD_TITLE = re.compile(
+    r"\bnew[ -]?grad(?:uate)?s?\b|\buniversity grad(?:uate)?s?\b|\bcollege grad(?:uate)?s?\b|"
+    r"\bearly[ -]career\b|\bentry[ -]level\b|\bcampus hire\b|\bclass of 20\d\d\b|"
+    r"\bgraduate (?:software |data |systems |hardware )?engineer\b", re.IGNORECASE)
+
+
+def title_kind(title: str) -> str | None:
+    """"internship" or "new_grad" if the title says so, else None."""
+    if _INTERN_TITLE.search(title):
+        return "internship"
+    return NEW_GRAD if _NEW_GRAD_TITLE.search(title) else None
+
+
+def kind_of(job: Job) -> str:
+    return NEW_GRAD if NEW_GRAD in job.flags else "internship"
+
+
 # --- seasons --------------------------------------------------------------------------------
 
 _TERM = re.compile(r"(?<![a-z])(spring(?!\s+boot)|summer|fall|autumn|winter)(?![a-z])"
@@ -172,8 +193,12 @@ def _seasons(title: str) -> set[tuple[str, int | None]]:
     return found
 
 
-def names_other_season(title: str, season: str) -> bool:
-    """True if the title clearly means a different season from `season` ("Summer 2027")."""
+def names_other_season(title: str, season: str, this_year: int = 0) -> bool:
+    """True if the title clearly means a different season from `season` ("Summer 2027"). With
+    "any", only a title that names nothing but years before `this_year` is another season."""
+    if season == "any":
+        years = {int(y) for y in _YEAR.findall(title)}
+        return bool(years) and all(y < this_year for y in years)
     term, year = season.split()[0].lower(), int(season.split()[-1])
     years = {int(y) for y in _YEAR.findall(title)}
     if mentioned := _seasons(title):
@@ -327,9 +352,10 @@ def dedupe(jobs: Sequence[Job]) -> list[Job]:
         core, season = _title_key(job.title, job.company)
         if job.url:
             posting, certain = _posting(job.url)
-            link = (posting,) if certain else (posting, company, core, season)
+            link = (posting,) if certain else (posting, company, core, season, kind_of(job))
             union(seen.setdefault(link, i), i)
-        same_role[company, core].append((season, i))
+        # "intern" isn't part of the core, so the kind keeps an internship and a new-grad role apart
+        same_role[company, core, kind_of(job)].append((season, i))
 
     for members in same_role.values():
         # Most specific titles first. A title without a season joins only one of those with one,
@@ -355,7 +381,7 @@ def without_name_variants(jobs: Sequence[Job]) -> list[Job]:
     kept: list[tuple[Job, tuple, frozenset[str]]] = []
     for job in jobs:
         core, season = _title_key(job.title, job.company)
-        if not any(core == c and (season <= s or s <= season)
+        if not any(core == c and (season <= s or s <= season) and kind_of(job) == kind_of(other)
                    and _same_company(job.company, other.company) and _same_places(job, other)
                    for other, c, s in kept):
             kept.append((job, core, season))
@@ -421,7 +447,8 @@ def find_to_job(find: JobFind) -> Job:
         "\n".join((find.company, find.title, find.url)).encode()).hexdigest()[:16]
     return Job(id=f"job:chat:{digest}", source="chat", company=find.company, title=find.title,
                location=find.location, remote=bool(_REMOTE.search(find.location)), url=find.url,
-               posted_at=find.posted_at, first_seen=find.found_at)
+               posted_at=find.posted_at, first_seen=find.found_at,
+               flags=[NEW_GRAD] if title_kind(find.title) == NEW_GRAD else [])
 
 
 def already_listed(job: Job, others: Sequence[Job]) -> bool:
@@ -461,14 +488,18 @@ def rejection(job: Job, profile: Profile, now: datetime,
     place = location_of(job)
     if place != "us":
         return "location" if place == "foreign" else "unknown location"
-    if names_other_season(job.title, profile.season):
+    wanted = profile.on(now.date())  # what is searched for on this day
+    if kind_of(job) not in wanted.kinds:
+        return "kind"
+    if kind_of(job) == "internship" and names_other_season(job.title, wanted.season, now.year):
         return "season"
     return None
 
 
 def filter_jobs(jobs: Sequence[Job], profile: Profile, now: datetime,
                 hours: int = DEFAULT_HOURS) -> list[Job]:
-    """US (or US-remote), the profile's season, posted within `hours`. Newest first."""
+    """US (or US-remote), the kinds and season wanted that day, posted within `hours`. Newest
+    first."""
     kept = [j for j in jobs if rejection(j, profile, now, hours) is None]
     return sorted(kept, key=lambda j: (-j.posted_at.timestamp(), j.company.lower(), j.title, j.id))
 

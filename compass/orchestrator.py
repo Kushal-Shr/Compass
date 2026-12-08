@@ -21,6 +21,7 @@ from .config import Config, Profile, Secrets
 from .connectors.base import Source, SourceResult
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalSource, RefreshLogin
+from .connectors.job_description import public_https
 from .connectors.jobs_ats import AtsJobsSource, board_from_url
 from .engine.estimate import auto_estimates
 from .engine.jobs import (
@@ -29,10 +30,13 @@ from .engine.jobs import (
 from .engine.merge import merge_events, merge_tasks
 from .engine.planner import plan_day
 from .engine.warnings import Warning, check
-from .models import Change, DayPlan, Event, Internships, Job, JobBoard, Task
+from .engine.applications import ApplicationsView, fold, refusal
+from .models import (
+    Application, ApplicationEvent, Change, DayPlan, Event, Internships, Job, JobBoard, Task,
+)
 from .outputs.brief import BriefData, not_listed, render_template, save_brief
 from .store import Store
-from .views import DUE_SOON_DAYS, due_soon
+from .views import DUE_SOON_DAYS, applications as views_applications, due_soon
 
 FETCH_PAST_DAYS = 7    # fetch a week back, so recently overdue work is seen
 FETCH_AHEAD_DAYS = 14
@@ -191,10 +195,11 @@ def find_internships(search: JobSearch, store: Store, config: Config, now: datet
     if run.lists_complete:
         listed = {j.id for j in run.results[0].jobs}
         saved = [j for j in saved if j.source != "github" or j.id in listed]
-    recent = filter_jobs(dedupe(saved), search.profile, now.astimezone(config.tz))
+    wanted = search.profile.on(now.astimezone(config.tz).date())
+    recent = filter_jobs(dedupe(saved), wanted, now.astimezone(config.tz))
     notes: list[str] = []
     if search.llm is not None:
-        scouted = scout_listings(recent, store, search.profile, search.llm, progress)
+        scouted = scout_listings(recent, store, wanted, search.llm, progress)
         recent, notes = scouted.jobs, scouted.notes
     low = config.jobs.min_score
     qualified = select_daily(recent, low, target=(0, len(recent)))  # without the cap
@@ -254,12 +259,14 @@ def _plan_day(results: list[SourceResult], store: Store, config: Config, now: da
 
 def brief_data(r: Refresh, config: Config, now: datetime,
                internships: Internships | None = None,
-               job_errors: Sequence[str] = ()) -> BriefData:
+               job_errors: Sequence[str] = (),
+               applications: ApplicationsView | None = None, notice: str = "") -> BriefData:
     return BriefData(
         date=r.plan.date, now=now, timezone=config.timezone, plan=r.plan,
         due=due_soon(r.tasks, now), changes=r.changes, warnings=r.warnings,
         errors=r.errors + list(job_errors), notes=r.notes,
-        titles={t.id: t.title for t in r.tasks}, jobs=internships,
+        titles={t.id: t.title for t in r.tasks}, jobs=internships, applications=applications,
+        notice=notice,
     )
 
 
@@ -339,7 +346,9 @@ def morning(sources: Sequence[Source], store: Store, config: Config, now: dateti
                     job_errors = [f"internships ({_error_text(exc)})"]
             results = fetching.result()
         r = _plan_day(results, store, config, now, notes)
-        data = brief_data(r, config, now, internships, job_errors)
+        data = brief_data(r, config, now, internships, job_errors,
+                          views_applications(store, config, now),
+                          jobs.profile.switch_notice(now.date()) if jobs else "")
         if llm is not None:
             progress("Writing the brief...")
         written = write_brief(data, llm) if llm is not None else None
@@ -358,6 +367,129 @@ def morning(sources: Sequence[Source], store: Store, config: Config, now: dateti
     return path
 
 
+def company_slug(job: Job) -> str:
+    """The company as it appears in tailored file names: lowercase letters and digits only."""
+    return re.sub(r"[^a-z0-9]+", "", job.company.lower())[:40] or "job"
+
+
+def find_tailored(folder: Path, job: Job, resume_name: str = "resume") -> tuple[str, str]:
+    """The newest tailored resume PDF and cover letter PDF for this job's company in
+    `folder`/tailored/ (file names, "" if none). Names are `<name>_<company>[_N].pdf`."""
+    def newest(stem: str) -> str:
+        pattern = re.compile(rf"{re.escape(stem)}_{company_slug(job)}(_\d+)?\.pdf")
+        files = [f for f in (folder / "tailored").glob("*.pdf") if pattern.fullmatch(f.name)]
+        return max(files, key=lambda f: (f.stat().st_mtime, f.name)).name if files else ""
+
+    return newest(resume_name), newest(cover_name(resume_name))
+
+
+def saved_listing(store: Store, ref: str) -> Job | None:
+    """The saved listing or chat find with this ID or link. Reads only."""
+    listed = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    return next((j for j in [*listed, *(find_to_job(f) for f in store.get_job_finds())]
+                 if ref in (j.id, j.url)), None)
+
+
+class ApplicationKit(BaseModel):
+    """Everything a chat gets to fill one application, and nothing more."""
+
+    job_id: str
+    company: str
+    title: str
+    apply_link: str
+    resume_file: str = ""      # full path of the tailored PDF on this computer, "" if none
+    cover_letter_file: str = ""
+    answers: dict[str, str] = {}
+
+
+def application_kit(store: Store, ref: str, profile: Profile | None,
+                    folder: Path | None) -> ApplicationKit:
+    """Reads only. Raises KeyError for an unknown job and ValueError for one that mustn't be
+    filled this way (LinkedIn, Indeed, or a link that isn't https)."""
+    job = saved_listing(store, ref)
+    if job is None:
+        raise KeyError(f"No saved listing with the ID or link {ref!r}. `compass jobs` shows "
+                       "them.")
+    if not public_https(job.url):
+        raise ValueError("This listing can't be filled this way: only https application pages, "
+                         "never LinkedIn or Indeed. Apply by hand.")
+    resume_file = cover_file = ""
+    if folder is not None:
+        found = find_tailored(folder, job, profile.resume_name if profile else "resume")
+        resume_file, cover_file = (str((folder / "tailored" / f).resolve()) if f else ""
+                                   for f in found)
+    answers = profile.application.model_dump() if profile and profile.application else {}
+    return ApplicationKit(job_id=job.id, company=job.company, title=job.title,
+                          apply_link=job.url, resume_file=resume_file,
+                          cover_letter_file=cover_file,
+                          answers={k: v for k, v in answers.items() if v})
+
+
+def kit_text(kit: ApplicationKit) -> str:
+    """The kit as a file to attach to a chat that can't reach Compass."""
+    lines = [f"# Application kit: {kit.company}, {kit.title}", "",
+             f"- Job ID: {kit.job_id}", f"- Apply at: {kit.apply_link}",
+             f"- Resume PDF: {kit.resume_file or '(none made yet)'}",
+             f"- Cover letter PDF: {kit.cover_letter_file or '(none made yet)'}", "",
+             "## Answers you may type", ""]
+    lines += [f"- {k}: {v}" for k, v in kit.answers.items()] or ["(none set)"]
+    lines += ["", "Leave every other field blank and list it. Never press the final Submit."]
+    return "\n".join(lines) + "\n"
+
+
+def save_kit(folder: Path, job: ApplicationKit, text: str) -> Path:
+    """Write the kit into `folder`/tailored/ (git-ignored). A newer kit replaces the old one."""
+    out = folder / "tailored"
+    out.mkdir(parents=True, exist_ok=True)
+    named = Job(id=job.job_id, source="kit", company=job.company, title=job.title,
+                url=job.apply_link)
+    path = out / f"{tailored_slug(named)}.kit.md"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def track_application(store: Store, ref: str, status: str, now: datetime, today: date,
+                      via: str = "status", happened_on: date | None = None, note: str = "",
+                      resume_file: str = "", cover_file: str = "",
+                      follow_up_on: date | None = None, folder: Path | None = None,
+                      resume_name: str = "resume") -> Application:
+    """Record one step of an application (D5: a new row, nothing edited) and return where it
+    stands now. `ref` is a saved listing's ID or link, or the ID of a tracked application.
+    `via` is "save", "apply" or "status". With `folder`, an apply with no files named picks up
+    the tailored PDFs made for that company. Raises KeyError for an unknown job and ValueError
+    for a step that can't be recorded; nothing is written then."""
+    events = store.get_application_events()
+    job = saved_listing(store, ref)
+    if job is None:
+        known = next((e for e in reversed(events) if ref in (e.job_id, e.url)), None)
+        if known is None:
+            raise KeyError(f"No saved listing with the ID or link {ref!r}. `compass jobs` shows "
+                           "them.")
+        job = Job(id=known.job_id, source="tracked", company=known.company, title=known.title,
+                  url=known.url)
+    mine = [a for a in fold(events) if a.job_id == job.id]
+    why = refusal(mine[0].status if mine else None, status, via)
+    if why:
+        raise ValueError(why)
+    day = happened_on or today
+    if day > today:
+        raise ValueError(f"{day} is in the future.")
+    if follow_up_on is not None and follow_up_on < day:
+        raise ValueError(f"The follow-up date {follow_up_on} is before {day}.")
+    for label, name in (("resume", resume_file), ("cover letter", cover_file)):
+        if name and (Path(name).name != name or folder is None
+                     or not (folder / "tailored" / name).is_file()):
+            raise ValueError(f"No {label} file named {name!r} in resume/tailored/.")
+    if via == "apply" and folder is not None and not (resume_file and cover_file):
+        found = find_tailored(folder, job, resume_name)
+        resume_file, cover_file = resume_file or found[0], cover_file or found[1]
+    store.add_application_event(ApplicationEvent(
+        job_id=job.id, company=job.company, title=job.title, url=job.url, status=status,
+        happened_on=day, note=" ".join(note.split())[:500], resume_file=resume_file,
+        cover_file=cover_file, follow_up_on=follow_up_on), now)
+    return next(a for a in fold(store.get_application_events()) if a.job_id == job.id)
+
+
 def tailored_slug(job: Job) -> str:
     """A safe file name from the company and title, which come from web pages."""
     def part(text: str) -> str:
@@ -365,13 +497,46 @@ def tailored_slug(job: Job) -> str:
     return "-".join(p for p in (part(job.company), part(job.title)) if p) or "job"
 
 
-def save_tailored(folder: Path, job: Job, tex: str) -> Path:
-    """Write a tailored resume into `folder`/tailored/. An existing copy is never overwritten."""
+def save_description(folder: Path, job: Job, text: str) -> Path:
+    """Keep a fetched job description in `folder`/tailored/ so it can be read and reused."""
     out = folder / "tailored"
     out.mkdir(parents=True, exist_ok=True)
-    slug, n = tailored_slug(job), 1
+    path = out / f"{tailored_slug(job)}.job.txt"
+    path.write_text(text + "\n", encoding="utf-8")
+    return path
+
+
+def cover_name(resume_name: str) -> str:
+    """`first_last_resume` -> `first_last_cover_letter` (the prefix of cover letter files)."""
+    stem = resume_name[:-len("resume")] if resume_name.endswith("resume") else resume_name + "_"
+    return stem + "cover_letter"
+
+
+def save_cover(folder: Path, job: Job, text: str, resume_name: str = "resume") -> Path:
+    """Write a cover letter into `folder`/tailored/ as `<name>_<company>.md`. Never overwrites."""
+    out = folder / "tailored"
+    out.mkdir(parents=True, exist_ok=True)
+    company = company_slug(job)
+    slug, n = f"{cover_name(resume_name)}_{company}", 1
     while True:
-        path = out / (f"{slug}.tex" if n == 1 else f"{slug}-{n}.tex")
+        path = out / (f"{slug}.md" if n == 1 else f"{slug}_{n}.md")
+        try:
+            with path.open("x", encoding="utf-8", newline="") as file:
+                file.write(text)
+            return path
+        except FileExistsError:
+            n += 1
+
+
+def save_tailored(folder: Path, job: Job, tex: str, name: str = "resume") -> Path:
+    """Write a tailored resume into `folder`/tailored/ as `<name>_<company>.tex`. An existing
+    copy is never overwritten: a second job at the same company gets `_2`."""
+    out = folder / "tailored"
+    out.mkdir(parents=True, exist_ok=True)
+    company = company_slug(job)
+    slug, n = f"{name}_{company}", 1
+    while True:
+        path = out / (f"{slug}.tex" if n == 1 else f"{slug}_{n}.tex")
         try:
             with path.open("x", encoding="utf-8", newline="") as file:
                 file.write(tex)

@@ -4,8 +4,8 @@ You find internship postings that my planner, Compass, doesn't have yet. Compass
 
 ## Each hunt
 
-1. Call `get_job_hunt`. It gives my target roles, locations and season, today's date, the oldest posting date accepted, what Compass already covers, and recent listings it already has. If it fails, tell me and stop.
-2. Search the web for each role, for internships in that season, in the United States or remote. Skip anything in `known_listings`.
+1. Call `get_job_hunt`. It gives my target roles, locations and season, `looking_for` (what to search for right now), today's date, the oldest posting date accepted, what Compass already covers, and recent listings it already has. If it fails, tell me and stop.
+2. Search the web for each role, for what `looking_for` says (internships in that season, and new-grad full-time roles if it names them), in the United States or remote. Skip anything in `known_listings`.
 3. **Open each posting and read it** before logging it. A search result or a list page isn't enough.
 4. For each posting that matches, is still open, and shows a posting date on or after `oldest_posted_date_accepted`, call `log_job` once with:
    - `company` and `title` as the posting writes them

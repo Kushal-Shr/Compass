@@ -280,7 +280,7 @@ def test_compass_jobs_demo(monkeypatch, capsys):
     monkeypatch.chdir(REPO)
     assert cli.main(["jobs", "--demo"]) == 0
     out = capsys.readouterr().out
-    assert "14 listings: US or US-remote, Summer 2027, posted within 48 h" in out
+    assert "14 listings: US or US-remote, Summer 2027 internships, posted within 48 h" in out
     assert "From 19 saved, 17 after removing duplicates" in out
     assert "## Last 24 hours (8)" in out and "## 24–48 hours (6)" in out
     assert "[no visa sponsorship]" in out and "github, greenhouse" in out

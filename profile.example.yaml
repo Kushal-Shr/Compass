@@ -12,6 +12,13 @@ locations:
 season: Summer 2027
 season_until: 2027-04-30   # the last day this season is searched
 
+# For a search that switches, use `seasons` instead of the two lines above. Each entry runs until
+# its `until` date; the last may leave it out. `name` is a season such as Summer 2027, or `any`
+# for any upcoming one. `kinds`: internship, new_grad.
+# seasons:
+#   - {name: Summer 2027, until: 2027-04-30}
+#   - {name: any, kinds: [internship, new_grad]}
+
 graduation: "2029-05"      # quoted "YYYY-MM"
 work_authorization: "US citizen"   # in your own words, e.g. visa type and sponsorship needs
 
@@ -23,3 +30,20 @@ experience:             # short bullets: jobs, projects, education
   - "Education: B.S. Computer Science, Example University"
   - "Teaching assistant for an introductory programming course"
   - "Project: a web app that tracks reading lists (Python, SQLite)"
+
+# Optional: signs cover letters (never sent to Claude)
+# full_name: First Last
+
+# Optional: tailored resumes are saved as <resume_name>_<company>.tex (default "resume")
+# resume_name: first_last_resume
+
+# Optional: the only things Claude may type into an application form for you (step 4.10). Only
+# these keys are accepted. Everything else on a form you fill yourself.
+application:
+  name: Sample Student
+  email: sample@example.edu
+  phone: "555-0100"
+  location: Springfield, IL
+  linkedin: https://www.linkedin.com/in/sample-student
+  github: https://github.com/sample-student
+  website: https://example.com

@@ -23,7 +23,7 @@ The same picture in text, for terminals and Claude Code:
 ```
                  ┌────────────────────────── connectors/ ───────────────────────────┐
                  │ canvas   gcal   jobs_github  jobs_ats  jobs_google               │
-                 │ outlook  canvas_files  resume     demo                           │
+                 │ outlook  canvas_files  resume  job_description  demo             │
                  └───────────────┬──────────────────────────────────────────────────┘
                                  │ SourceResult(tasks, events, jobs, emails, error)
                                  ▼                       (fetched in parallel threads)
@@ -172,7 +172,7 @@ prepare (code)  →  llm.call (one module)  →  verify (code)  →  fallback (c
 | `scout_filter` | Haiku | 2.8 | Schema. The result is saved on the job, so it's never re-sent | Job stays unscored |
 | `scout` | Sonnet | 2.8 | Schema. `select_daily` picks in code and never pads | Fewer jobs, with a note |
 | `tailor` | Sonnet | 4.5 | A rewording uses only its bullet's and heading's words plus connectors, keeping every number, name and the opening verb. Orders must be permutations. Preamble and contact block are never sent or edited (`engine/resume_tex.py`) | That edit isn't made, and is reported |
-| `cover` | Sonnet (Opus with `--best`) | 4.7 | Claims must come from the profile or resume | Flagged |
+| `cover` | Sonnet (Opus with `--best`) | 4.7 | Numbers and capitalised names or technologies must appear in the profile, resume or job text (`engine/cover_check.py`); the greeting and sign-off are added by code; the contact block is never sent | Listed for the user to read; the draft is kept |
 | `inbox` | Haiku | 5.3 | Labels from a fixed set. Dates parsed by code. Cached by message ID | `fyi` |
 | deadline match, replies, exam lines | Haiku | 5.4, 5.6, 8.1 | Only used on ties. Status changes need you to confirm | No change |
 
@@ -232,5 +232,5 @@ These aren't in `plan/README.md` yet. Each one says which step it lands in.
 - **D4. `views.py` is the shared read layer** for the brief, the MCP tools and the dashboard. *Lands in 2.2, and 2.10 reuses it.*
 - **D5. User data is append-only rows with UUIDs**: `progress`, `estimate_overrides`, `application_events`, `habit_log`. `compass sync` carries all of them, not just `progress`. *Lands in 1.4 (overrides), 3.3 (sync), and 4.8 (applications).*
 - **D6. The write gate comes earlier**, at the first outside write (5.7, brief delivery), not 7.1. That way 5.7 doesn't build its own `enabled` flag only to replace it later.
-- **D7. The MCP write rule** becomes "only `log_*` tools write, and only to append-only user tables". 9.3 adds `log_habit`, which contradicts "`log_progress` is the only tool that writes". Since step 3.7, a log is also followed by an automatic `compass sync` (to the private state repo), so it reaches the scheduled run. `log_job` (4.3) does the same.
+- **D7. The MCP write rule** becomes "only `log_*` tools write, and only to append-only user tables". 9.3 adds `log_habit`, which contradicts "`log_progress` is the only tool that writes". Since step 3.7, a log is also followed by an automatic `compass sync` (to the private state repo), so it reaches the scheduled run. `log_job` (4.3) does the same. `get_applications` (4.8) and `get_application_kit` (4.10) are read-only; `log_application` (4.10) appends to `application_events` like the other `log_*` tools.
 - **D8. Heavy tasks you start yourself run in Claude chat** on the Pro plan, not through the API: the internship web search (4.3) and browser help with applications (4.10). Chats reach Compass only through MCP tools, so code still validates what they log. Unattended runs keep using `agents/llm.py`. Compass never submits an application: you do. *Lands in 4.3 and 4.10.*

@@ -16,11 +16,12 @@ from pydantic import BaseModel
 
 from ..engine.jobs import DEFAULT_HOURS, group_by_age
 from ..engine.warnings import Warning
-from ..models import Change, DayPlan, Internships, Job, Task
+from ..engine.applications import ACTIVE, ApplicationsView
+from ..models import Application, Change, DayPlan, Internships, Job, Task
 from ..views import DUE_SOON_DAYS
 
 FLAG_TEXT = {"citizenship": "US citizenship required", "no_sponsorship": "no visa sponsorship",
-             "advanced_degree": "advanced degree required"}
+             "advanced_degree": "advanced degree required", "new_grad": "new-grad full-time"}
 
 
 class BriefData(BaseModel):
@@ -35,6 +36,8 @@ class BriefData(BaseModel):
     notes: list[str] = []     # one line per source that wasn't configured
     titles: dict[str, str] = {}  # task ID -> title, to describe changes and unplaced tasks
     jobs: Internships | None = None  # None when internships weren't searched
+    applications: ApplicationsView | None = None
+    notice: str = ""  # something about to change, such as the job search switching
 
     @property
     def tz(self) -> ZoneInfo:
@@ -129,7 +132,9 @@ def header_lines(data: BriefData) -> list[str]:
         lines.append(f"> **Source failed:** {error}. Its data is from the last good run.")
     for note in data.notes:
         lines.append(f"> **Not configured:** {note}.")
-    if data.errors or data.notes:
+    if data.notice:
+        lines.append(f"> **Heads up:** {data.notice}")
+    if data.errors or data.notes or data.notice:
         lines.append("")
     return lines
 
@@ -209,6 +214,36 @@ def internship_lines(data: BriefData) -> list[str]:
     return lines
 
 
+def application_summary(found: ApplicationsView) -> list[str]:
+    """"2 applied this week. 1 follow-up due." and how many are at each stage."""
+    due = len(found.follow_ups)
+    lines = [f"{found.applied_this_week} applied this week. "
+             f"{due} follow-up{'' if due == 1 else 's'} due."]
+    counts = [(s, sum(1 for a in found.applications if a.status == s)) for s in ACTIVE]
+    stages = ", ".join(f"{n} {s}" for s, n in counts if n)
+    return lines + ([f"Open: {stages}."] if stages else [])
+
+
+def follow_up_line(a: Application, today: date) -> str:
+    since = ""
+    if a.applied_on:
+        days = (today - a.applied_on).days
+        since = f" · applied {day_label(a.applied_on)} ({days} day{'' if days == 1 else 's'} ago)"
+    when = "due today" if a.follow_up_on == today else f"was due {day_label(a.follow_up_on)}"
+    return f"{a.company} — {a.title}{since} · follow-up {when}"
+
+
+def application_lines(data: BriefData) -> list[str]:
+    """The "Applications" section, or nothing while none are tracked."""
+    found = data.applications
+    if found is None or not found.applications:
+        return []
+    lines = ["## Applications", "", *application_summary(found), ""]
+    if found.follow_ups:
+        lines += [f"- {_plain(follow_up_line(a, data.date))}" for a in found.follow_ups] + [""]
+    return lines
+
+
 def render_template(data: BriefData) -> str:
     tz = data.tz
     lines = header_lines(data)
@@ -264,6 +299,7 @@ def render_template(data: BriefData) -> str:
         lines.append("None.")
     lines.append("")
 
+    lines += application_lines(data)
     lines += internship_lines(data)
     return "\n".join(lines)
 

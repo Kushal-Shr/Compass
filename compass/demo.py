@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from .models import Event, Job, Task
+from .models import ApplicationEvent, Event, Job, Task
 
 DEMO_TZ = ZoneInfo("America/Chicago")
 DEMO_TODAY = datetime(2026, 11, 30, 7, 0, tzinfo=DEMO_TZ)  # a Monday
@@ -193,6 +193,27 @@ DEMO_JOB = Job(id="job:demo:tailor", source="github", company="Sample Systems",
                url="https://example.com/jobs/data-intern")
 DEMO_DESCRIPTION = ("Sample Systems is looking for a data engineering intern to build Python "
                     "pipelines and SQL models. Kubernetes is a plus.")
+# The demo cover letter: grounded in DEMO_RESUME, except one claim the check flags (Terraform).
+DEMO_COVER = {"paragraphs": [
+    "Sample Systems is hiring a data engineering intern to build Python pipelines and SQL models, "
+    "and that is the work I have been doing and want to do more of. I am a Computer "
+    "Science student and I look for projects where data has to be loaded, "
+    "checked and put to use, which is why this role stands out to me.",
+    "At Example Co I built a Python data pipeline that loads 12 tables into PostgreSQL, so I "
+    "know the unglamorous parts of that job: matching schemas, handling bad rows and keeping a "
+    "load repeatable. In the same internship I wrote unit tests for the billing service and "
+    "raised coverage by 30%, which taught me to treat tests as part of the work and not as an "
+    "extra at the end. Both tasks involved reading a lot of existing code before changing any of "
+    "it, a habit I try to carry into every team I join.",
+    "Outside of work I built Study Planner in Python and SQLite, a tool that schedules study "
+    "blocks around calendar events, and Recipe Box, a web app for saving and sharing recipes. "
+    "Study Planner is the closer match: it keeps its data in SQL, and the planning logic is "
+    "separate from the storage so that each part can be tested alone. I have also deployed "
+    "services with Terraform, and I would like to do more of that on a real team.",
+    "I would welcome the chance to bring that mix of data pipeline work, testing and steady "
+    "habits to Sample Systems next summer. Thank you for your time and for considering my "
+    "application.",
+]}
 # What Claude "answers" in the demo. The first rewording adds a technology, so code refuses it.
 DEMO_TAILORING = {
     "rewordings": [
@@ -205,3 +226,20 @@ DEMO_TAILORING = {
     "projects": ["e2"],
     "skills": [{"id": "s1", "items": ["Python", "SQL", "JavaScript"]}],
 }
+
+
+def demo_applications() -> list[ApplicationEvent]:
+    """Made-up applications as of DEMO_TODAY: one needs a follow-up, one is new this week."""
+    def step(job: str, company: str, title: str, status: str, day: int, **more) -> ApplicationEvent:
+        return ApplicationEvent(job_id=f"job:demo:{job}", company=company, title=title,
+                                url=f"https://example.com/jobs/{job}", status=status,
+                                happened_on=date(2026, 11, day), **more)
+
+    return [
+        step("a1", "Northwind Labs", "Software Engineering Intern", "applied", 18,
+             resume_file="resume_northwindlabs.pdf"),
+        step("a2", "Contoso", "Data Science Intern", "applied", 25),
+        step("a3", "Fabrikam Robotics", "Embedded Intern", "applied", 10),
+        step("a3", "Fabrikam Robotics", "Embedded Intern", "interview", 24, note="Phone screen set"),
+        step("a4", "Tailspin", "Platform Intern", "saved", 29),
+    ]

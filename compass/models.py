@@ -87,6 +87,45 @@ class JobFind(BaseModel):
     found_at: datetime | None = None  # set by the store
 
 
+STATUSES = ("saved", "applied", "interview", "offer", "rejected", "withdrawn")
+Status = Literal["saved", "applied", "interview", "offer", "rejected", "withdrawn"]
+
+
+class ApplicationEvent(BaseModel):
+    """One step in an application: a user row (D5), never edited. The job's company, title and
+    link are copied in, so the row still reads right if the listing leaves `jobs`."""
+
+    id: str = ""  # a UUID, set by the store
+    job_id: str
+    company: str
+    title: str
+    url: str = ""
+    status: Status
+    happened_on: date            # a calendar date, as the user lives it (not a UTC time)
+    note: str = ""
+    resume_file: str = ""        # file names in resume/tailored/, no paths
+    cover_file: str = ""
+    follow_up_on: date | None = None
+    created_at: datetime | None = None  # set by the store
+
+
+class Application(BaseModel):
+    """An application as it stands now, folded from its events."""
+
+    job_id: str
+    company: str
+    title: str
+    url: str = ""
+    status: Status
+    applied_on: date | None = None   # the first time it became "applied"
+    updated_on: date                 # the date of the latest event
+    follow_up_on: date | None = None  # a date to follow up, if one is due or set
+    resume_file: str = ""
+    cover_file: str = ""
+    note: str = ""                   # the latest note
+    events: int = 1
+
+
 class Internships(BaseModel):
     """A day's internship list, as the scout and `select_daily` left it."""
 

@@ -9,6 +9,7 @@ import pytest
 from compass import cli
 from compass.agents.llm import LLMError
 from compass.agents.tailor import SYSTEM, Edits, TailorError, tailor
+from compass.connectors.job_description import DescriptionError
 from compass.demo import DEMO_DESCRIPTION, DEMO_JOB, DEMO_RESUME, DEMO_TAILORING, DEMO_TODAY
 from compass.engine.resume_tex import check_rewording, escape, parse, plain, render
 from compass.models import Job
@@ -210,7 +211,7 @@ def test_file_names_are_safe_and_copies_are_never_overwritten(tmp_path):
               url="https://example.com")
     assert "/" not in tailored_slug(job) and ".." not in tailored_slug(job)
     first, second = save_tailored(tmp_path, job, "one"), save_tailored(tmp_path, job, "two")
-    assert first.parent == tmp_path / "tailored" and second.name.endswith("-2.tex")
+    assert first.parent == tmp_path / "tailored" and first.name == "resume_evilco.tex" and second.name == "resume_evilco_2.tex"
     assert (first.read_text(), second.read_text()) == ("one", "two")
 
 
@@ -234,6 +235,7 @@ def folder(tmp_path, monkeypatch):
     with Store("compass.db") as store:
         store.upsert_job(DEMO_JOB, DEMO_TODAY)
     monkeypatch.setattr(cli, "LLM", lambda *a: FakeLLM(**DEMO_TAILORING))
+    monkeypatch.setattr(cli, "fetch_description", lambda url: pytest.fail("fetched " + url))
     return tmp_path
 
 
@@ -241,10 +243,26 @@ def folder(tmp_path, monkeypatch):
 def test_tailor_writes_a_copy_and_leaves_the_main_resume(folder, capsys, which):
     main = (folder / "resume" / "main.tex").read_bytes()
     assert cli.main(["tailor", which, "--description", "job.txt"]) == 0
-    copy = folder / "resume" / "tailored" / "sample-systems-data-engineering-intern.tex"
+    copy = folder / "resume" / "tailored" / "resume_samplesystems.tex"
     assert copy.read_text().startswith(PREAMBLE) and copy.read_text() != DEMO_RESUME
     assert (folder / "resume" / "main.tex").read_bytes() == main
     assert "Wrote resume/tailored/" in capsys.readouterr().out
+
+
+def test_the_copy_is_named_from_the_profile(folder):
+    (folder / "profile.yaml").write_text(
+        (REPO / "profile.example.yaml").read_text() + "\nresume_name: first_last_resume\n")
+    assert cli.main(["tailor", DEMO_JOB.id, "--description", "job.txt"]) == 0
+    assert (folder / "resume" / "tailored" / "first_last_resume_samplesystems.tex").exists()
+
+
+@pytest.mark.parametrize("bad", ["a b", "../x", "a/b", ""])
+def test_a_bad_resume_name_is_refused(bad):
+    from compass.config import Profile
+    import yaml
+    data = yaml.safe_load((REPO / "profile.example.yaml").read_text()) | {"resume_name": bad}
+    with pytest.raises(ValueError):
+        Profile.model_validate(data)
 
 
 def test_dry_run_writes_nothing(folder, capsys):
@@ -255,13 +273,38 @@ def test_dry_run_writes_nothing(folder, capsys):
 
 @pytest.mark.parametrize("args, said", [
     ([], "Usage"),
-    ([DEMO_JOB.id], "Usage"),
     ([DEMO_JOB.id, "--description", "missing.txt"], "Couldn't read"),
     (["job:github:none", "--description", "job.txt"], "No saved listing"),
 ])
 def test_tailor_explains_bad_input(folder, capsys, args, said):
     assert cli.main(["tailor", *args]) == 1
     assert said in capsys.readouterr().err
+
+
+def test_without_a_file_the_job_page_is_read_and_kept(folder, monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(cli, "fetch_description",
+                        lambda url: seen.append(url) or DEMO_DESCRIPTION)
+    assert cli.main(["tailor", DEMO_JOB.id]) == 0
+    assert seen == [DEMO_JOB.url]
+    kept = folder / "resume" / "tailored" / "sample-systems-data-engineering-intern.job.txt"
+    assert kept.read_text().strip() == DEMO_DESCRIPTION.strip()
+    assert (folder / "resume" / "tailored" / "resume_samplesystems.tex").exists()
+    assert "saved as resume/tailored/" in capsys.readouterr().err
+
+
+def test_a_file_means_the_page_is_not_read(folder):
+    assert cli.main(["tailor", DEMO_JOB.id, "--description", "job.txt", "--dry-run"]) == 0
+
+
+def test_a_page_that_cant_be_read_says_what_to_do(folder, monkeypatch, capsys):
+    def fail(url):
+        raise DescriptionError("Couldn't read it. Paste the description into a file.")
+
+    monkeypatch.setattr(cli, "fetch_description", fail)
+    assert cli.main(["tailor", DEMO_JOB.id]) == 1
+    assert "Paste the description" in capsys.readouterr().err
+    assert not (folder / "resume" / "tailored").exists()
 
 
 def test_a_failed_call_writes_nothing(folder, monkeypatch, capsys):

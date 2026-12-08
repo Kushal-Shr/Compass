@@ -60,7 +60,8 @@ then can't read the calendar any more.</p>
 <h2>Resume</h2>
 <p>When the user asks Compass to tailor their resume to a job, it sends the resume's experience,
 project, competition and skill entries (including roles, employers, dates and places) and the job
-description to Anthropic's API. The contact block, the document's setup and sections without
+description to Anthropic's API. Unless the user supplies the description in a file, Compass
+downloads the job's public web page to read it; that request carries no personal data. The contact block, the document's setup and sections without
 bullet points, such as education, aren't sent. The resume files and tailored copies stay on the
 user's own computer and aren't part of scheduled runs.</p>
 

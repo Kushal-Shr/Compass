@@ -23,7 +23,7 @@ The same picture in text, for terminals and Claude Code:
 ```
                  ┌────────────────────────── connectors/ ───────────────────────────┐
                  │ canvas   gcal   jobs_github  jobs_ats  jobs_google               │
-                 │ outlook  canvas_files  resume     demo                           │
+                 │ outlook  canvas_files  resume  job_description  demo             │
                  └───────────────┬──────────────────────────────────────────────────┘
                                  │ SourceResult(tasks, events, jobs, emails, error)
                                  ▼                       (fetched in parallel threads)

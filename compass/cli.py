@@ -10,11 +10,13 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import textwrap
 from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import urlsplit
 
 import yaml
 from pydantic import ValidationError
@@ -27,6 +29,7 @@ from .config import Config, Profile, load_config, load_env, load_profile
 from .connectors.canvas import CanvasError, CanvasSource
 from .connectors.gcal import GCalError, GCalSource, RefreshLogin, google_credentials
 from .connectors import resume
+from .connectors.job_description import DescriptionError, fetch_description
 from .connectors.jobs_ats import AtsJobsSource
 from .connectors.jobs_github import GitHubJobsSource
 from .connectors.base import Source
@@ -36,7 +39,7 @@ from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection, source_st
 from .models import Job
 from .orchestrator import (
     BriefCheck, JobSearch, SourceFailed, build_sources, check_brief, fetch_jobs, find_internships,
-    merge_job_finds, morning, refresh, save_tailored, scout_listings,
+    merge_job_finds, morning, refresh, save_description, save_tailored, scout_listings,
 )
 from .outputs.brief import FLAG_TEXT, day_label
 from .store import Store
@@ -307,13 +310,14 @@ def _cmd_tailor(args: argparse.Namespace) -> int:
         job, description, original = DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME
         profile, llm = load_profile(DEMO_PROFILE), DemoLLM()
     else:
-        if not args.job_id or not args.description:
-            print("Usage: compass tailor <job-id or link> --description job.txt (the job ID is "
-                  "shown by `compass jobs`; paste the job description into the file).",
+        if not args.job_id:
+            print("Usage: compass tailor <job-id or link> [--description job.txt] (the job ID is "
+                  "shown by `compass jobs`; without --description the job's page is read).",
                   file=sys.stderr)
             return 1
         try:
-            description = Path(args.description).read_text(encoding="utf-8")
+            description = (Path(args.description).read_text(encoding="utf-8")
+                           if args.description else None)
             main = folder / resume.main_file(folder)
             with main.open(encoding="utf-8", newline="") as file:
                 original = file.read()
@@ -328,6 +332,16 @@ def _cmd_tailor(args: argparse.Namespace) -> int:
             print(f"No saved listing with the ID or link {args.job_id!r}. `compass jobs` shows "
                   "them.", file=sys.stderr)
             return 1
+        if description is None:
+            print(f"Reading the job page at {urlsplit(job.url).hostname}...", file=sys.stderr)
+            try:
+                description = fetch_description(job.url)
+            except DescriptionError as exc:
+                print(exc, file=sys.stderr)
+                return 1
+            kept = save_description(folder, job, description)
+            print(f"Read {len(description)} characters, saved as {kept}. It starts:\n"
+                  + textwrap.indent(textwrap.shorten(description, 300), "  "), file=sys.stderr)
         try:
             profile = load_profile("profile.yaml")
         except (OSError, ValueError, yaml.YAMLError):
@@ -353,7 +367,7 @@ def _cmd_tailor(args: argparse.Namespace) -> int:
     if args.demo or args.dry_run:
         print("\nNothing written" + (" (demo)." if args.demo else " (dry run)."))
         return 0
-    print(f"\nWrote {save_tailored(folder, job, result.tex)}. Read it before you use it.")
+    print(f"\nWrote {save_tailored(folder, job, result.tex, profile.resume_name if profile else 'resume')}. Read it before you use it.")
     return 0
 
 
@@ -869,7 +883,8 @@ def build_parser() -> argparse.ArgumentParser:
         _cmd_resume_check)
     tail = add("tailor", "make a copy of your resume aimed at one job", _cmd_tailor)
     tail.add_argument("job_id", nargs="?", help="the job's ID or link, as `compass jobs` shows it")
-    tail.add_argument("--description", metavar="FILE", help="a text file with the job description")
+    tail.add_argument("--description", metavar="FILE",
+                      help="a text file with the job description (default: read the job's page)")
     tail.add_argument("--dry-run", action="store_true", help="show the changes without writing")
     gcheck = sub.add_parser("gcal-check", help="count Google Calendar events per day")
     gcheck.set_defaults(func=_cmd_gcal_check)

@@ -365,13 +365,24 @@ def tailored_slug(job: Job) -> str:
     return "-".join(p for p in (part(job.company), part(job.title)) if p) or "job"
 
 
-def save_tailored(folder: Path, job: Job, tex: str) -> Path:
-    """Write a tailored resume into `folder`/tailored/. An existing copy is never overwritten."""
+def save_description(folder: Path, job: Job, text: str) -> Path:
+    """Keep a fetched job description in `folder`/tailored/ so it can be read and reused."""
     out = folder / "tailored"
     out.mkdir(parents=True, exist_ok=True)
-    slug, n = tailored_slug(job), 1
+    path = out / f"{tailored_slug(job)}.job.txt"
+    path.write_text(text + "\n", encoding="utf-8")
+    return path
+
+
+def save_tailored(folder: Path, job: Job, tex: str, name: str = "resume") -> Path:
+    """Write a tailored resume into `folder`/tailored/ as `<name>_<company>.tex`. An existing
+    copy is never overwritten: a second job at the same company gets `_2`."""
+    out = folder / "tailored"
+    out.mkdir(parents=True, exist_ok=True)
+    company = re.sub(r"[^a-z0-9]+", "", job.company.lower())[:40] or "job"
+    slug, n = f"{name}_{company}", 1
     while True:
-        path = out / (f"{slug}.tex" if n == 1 else f"{slug}-{n}.tex")
+        path = out / (f"{slug}.tex" if n == 1 else f"{slug}_{n}.tex")
         try:
             with path.open("x", encoding="utf-8", newline="") as file:
                 file.write(tex)

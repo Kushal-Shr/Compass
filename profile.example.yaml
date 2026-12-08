@@ -23,3 +23,6 @@ experience:             # short bullets: jobs, projects, education
   - "Education: B.S. Computer Science, Example University"
   - "Teaching assistant for an introductory programming course"
   - "Project: a web app that tracks reading lists (Python, SQLite)"
+
+# Optional: tailored resumes are saved as <resume_name>_<company>.tex (default "resume")
+# resume_name: first_last_resume

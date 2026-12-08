@@ -157,6 +157,8 @@ class Profile(_Section):
     work_authorization: Text
     skills: list[Text] = Field(min_length=1)
     experience: list[Text] = Field(min_length=1)
+    # Start of tailored resume file names: <resume_name>_<company>.tex (never sent to Claude)
+    resume_name: str = Field(default="resume", pattern=r"^[A-Za-z0-9_-]{1,60}$")
 
 
 def load_profile(path: str | Path = "profile.yaml") -> Profile:

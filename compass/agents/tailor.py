@@ -76,15 +76,20 @@ class TailorError(Exception):
     pass
 
 
-def prompt_for(job: Job, description: str, resume: Resume) -> str:
+def resume_payload(resume: Resume) -> dict:
+    """What Claude may see of the resume: entries with bullets or projects, and skill lines."""
     entries = [{"id": e.id, "section": e.section, "heading": e.heading, "project": e.is_project,
                 "bullets": [{"id": b.id, "text": b.text}
                             | ({} if b.rewordable else {"fixed": True}) for b in e.bullets]}
                for e in resume.entries if e.bullets or e.is_project]
     skills = [{"id": s.id, "label": s.label, "items": s.names} for s in resume.skills]
+    return {"entries": entries, "skills": skills}
+
+
+def prompt_for(job: Job, description: str, resume: Resume) -> str:
     return json.dumps({"job": {"company": job.company, "title": job.title,
                                "description": description[:DESCRIPTION_CHARS]},
-                       "resume": {"entries": entries, "skills": skills}}, ensure_ascii=False)
+                       "resume": resume_payload(resume)}, ensure_ascii=False)
 
 
 def apply_edits(resume: Resume, edits: Edits, profile: Profile | None = None) -> Tailored:

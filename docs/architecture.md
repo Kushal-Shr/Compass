@@ -172,7 +172,7 @@ prepare (code)  →  llm.call (one module)  →  verify (code)  →  fallback (c
 | `scout_filter` | Haiku | 2.8 | Schema. The result is saved on the job, so it's never re-sent | Job stays unscored |
 | `scout` | Sonnet | 2.8 | Schema. `select_daily` picks in code and never pads | Fewer jobs, with a note |
 | `tailor` | Sonnet | 4.5 | A rewording uses only its bullet's and heading's words plus connectors, keeping every number, name and the opening verb. Orders must be permutations. Preamble and contact block are never sent or edited (`engine/resume_tex.py`) | That edit isn't made, and is reported |
-| `cover` | Sonnet (Opus with `--best`) | 4.7 | Claims must come from the profile or resume | Flagged |
+| `cover` | Sonnet (Opus with `--best`) | 4.7 | Numbers and capitalised names or technologies must appear in the profile, resume or job text (`engine/cover_check.py`); the greeting and sign-off are added by code; the contact block is never sent | Listed for the user to read; the draft is kept |
 | `inbox` | Haiku | 5.3 | Labels from a fixed set. Dates parsed by code. Cached by message ID | `fyi` |
 | deadline match, replies, exam lines | Haiku | 5.4, 5.6, 8.1 | Only used on ties. Status changes need you to confirm | No change |
 

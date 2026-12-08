@@ -158,6 +158,7 @@ class Profile(_Section):
     skills: list[Text] = Field(min_length=1)
     experience: list[Text] = Field(min_length=1)
     # Start of tailored resume file names: <resume_name>_<company>.tex (never sent to Claude)
+    full_name: str = Field(default="", max_length=80)  # signs cover letters; never sent to Claude
     resume_name: str = Field(default="resume", pattern=r"^[A-Za-z0-9_-]{1,60}$")
 
 

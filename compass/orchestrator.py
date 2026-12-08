@@ -374,6 +374,28 @@ def save_description(folder: Path, job: Job, text: str) -> Path:
     return path
 
 
+def cover_name(resume_name: str) -> str:
+    """`first_last_resume` -> `first_last_cover_letter` (the prefix of cover letter files)."""
+    stem = resume_name[:-len("resume")] if resume_name.endswith("resume") else resume_name + "_"
+    return stem + "cover_letter"
+
+
+def save_cover(folder: Path, job: Job, text: str, resume_name: str = "resume") -> Path:
+    """Write a cover letter into `folder`/tailored/ as `<name>_<company>.md`. Never overwrites."""
+    out = folder / "tailored"
+    out.mkdir(parents=True, exist_ok=True)
+    company = re.sub(r"[^a-z0-9]+", "", job.company.lower())[:40] or "job"
+    slug, n = f"{cover_name(resume_name)}_{company}", 1
+    while True:
+        path = out / (f"{slug}.md" if n == 1 else f"{slug}_{n}.md")
+        try:
+            with path.open("x", encoding="utf-8", newline="") as file:
+                file.write(text)
+            return path
+        except FileExistsError:
+            n += 1
+
+
 def save_tailored(folder: Path, job: Job, tex: str, name: str = "resume") -> Path:
     """Write a tailored resume into `folder`/tailored/ as `<name>_<company>.tex`. An existing
     copy is never overwritten: a second job at the same company gets `_2`."""

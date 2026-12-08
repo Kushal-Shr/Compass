@@ -24,6 +24,7 @@ from pydantic import ValidationError
 from .agents.demo_llm import DemoLLM
 from .agents.llm import LLM, LLMError
 from .agents.scout import select_daily
+from .agents.cover import AGENT as COVER_AGENT, BEST_AGENT, Recipient, draft
 from .agents.tailor import TailorError, tailor
 from .config import Config, Profile, load_config, load_env, load_profile
 from .connectors.canvas import CanvasError, CanvasSource
@@ -39,9 +40,10 @@ from .engine.jobs import dedupe, filter_jobs, group_by_age, rejection, source_st
 from .models import Job
 from .orchestrator import (
     BriefCheck, JobSearch, SourceFailed, build_sources, check_brief, fetch_jobs, find_internships,
-    merge_job_finds, morning, refresh, save_description, save_tailored, scout_listings,
+    merge_job_finds, morning, refresh, save_cover, save_description, save_tailored, scout_listings,
 )
 from .outputs.brief import FLAG_TEXT, day_label
+from .outputs.cover_pdf import compile_letter
 from .outputs.resume_pdf import PdfError, compile_pdf
 from .store import Store
 from .sync import SyncError, SyncResult, restore, save, sync
@@ -303,51 +305,70 @@ def _print_resume(folder: Path) -> int:
     return 0 if found else 1
 
 
+class JobInputs(NamedTuple):
+    job: Job
+    description: str
+    resume_tex: str
+    profile: Profile | None
+    llm: LLM | DemoLLM
+
+
+def _job_inputs(args: argparse.Namespace, config: Config, folder: Path,
+                command: str) -> JobInputs | None:
+    """What `tailor` and `cover` both need: the job, its description (a file or the job's page),
+    the resume's main file, the profile if there is one, and a way to ask Claude. Prints why and
+    returns None when something is missing."""
+    if args.demo:
+        return JobInputs(DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME, load_profile(DEMO_PROFILE),
+                         DemoLLM())
+    if not args.job_id:
+        print(f"Usage: compass {command} <job-id or link> [--description job.txt] (the job ID is "
+              "shown by `compass jobs`; without --description the job's page is read).",
+              file=sys.stderr)
+        return None
+    try:
+        description = (Path(args.description).read_text(encoding="utf-8")
+                       if args.description else None)
+        main = folder / resume.main_file(folder)
+        with main.open(encoding="utf-8", newline="") as file:
+            original = file.read()
+    except (OSError, UnicodeError, resume.ResumeError) as exc:
+        print(f"Couldn't read the input: {exc}", file=sys.stderr)
+        return None
+    store = Store(DB_PATH)
+    merge_job_finds(store)
+    saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
+    job = next((j for j in saved if args.job_id in (j.id, j.url)), None)
+    if job is None:
+        print(f"No saved listing with the ID or link {args.job_id!r}. `compass jobs` shows "
+              "them.", file=sys.stderr)
+        return None
+    if description is None:
+        print(f"Reading the job page at {urlsplit(job.url).hostname}...", file=sys.stderr)
+        try:
+            description = fetch_description(job.url)
+        except DescriptionError as exc:
+            print(exc, file=sys.stderr)
+            return None
+        kept = save_description(folder, job, description)
+        print(f"Read {len(description)} characters, saved as {kept}. It starts:\n"
+              + textwrap.indent(textwrap.shorten(description, 300), "  "), file=sys.stderr)
+    try:
+        profile = load_profile("profile.yaml")
+    except (OSError, ValueError, yaml.YAMLError):
+        profile = None
+    return JobInputs(job, description, original, profile,
+                     LLM(config, store, lambda: datetime.now(config.tz)))
+
+
 def _cmd_tailor(args: argparse.Namespace) -> int:
     """A copy of the resume aimed at one job. This calls Claude (not with --demo)."""
-    config = load_config()
     folder = Path("resume")
-    if args.demo:
-        job, description, original = DEMO_JOB, DEMO_DESCRIPTION, DEMO_RESUME
-        profile, llm = load_profile(DEMO_PROFILE), DemoLLM()
-    else:
-        if not args.job_id:
-            print("Usage: compass tailor <job-id or link> [--description job.txt] (the job ID is "
-                  "shown by `compass jobs`; without --description the job's page is read).",
-                  file=sys.stderr)
-            return 1
-        try:
-            description = (Path(args.description).read_text(encoding="utf-8")
-                           if args.description else None)
-            main = folder / resume.main_file(folder)
-            with main.open(encoding="utf-8", newline="") as file:
-                original = file.read()
-        except (OSError, UnicodeError, resume.ResumeError) as exc:
-            print(f"Couldn't read the input: {exc}", file=sys.stderr)
-            return 1
-        store = Store(DB_PATH)
-        merge_job_finds(store)
-        saved = store.get_jobs(datetime.min.replace(tzinfo=timezone.utc))
-        job = next((j for j in saved if args.job_id in (j.id, j.url)), None)
-        if job is None:
-            print(f"No saved listing with the ID or link {args.job_id!r}. `compass jobs` shows "
-                  "them.", file=sys.stderr)
-            return 1
-        if description is None:
-            print(f"Reading the job page at {urlsplit(job.url).hostname}...", file=sys.stderr)
-            try:
-                description = fetch_description(job.url)
-            except DescriptionError as exc:
-                print(exc, file=sys.stderr)
-                return 1
-            kept = save_description(folder, job, description)
-            print(f"Read {len(description)} characters, saved as {kept}. It starts:\n"
-                  + textwrap.indent(textwrap.shorten(description, 300), "  "), file=sys.stderr)
-        try:
-            profile = load_profile("profile.yaml")
-        except (OSError, ValueError, yaml.YAMLError):
-            profile = None  # only helps recognise technology names
-        llm = LLM(config, store, lambda: datetime.now(config.tz))
+    inputs = _job_inputs(args, load_config(), folder, "tailor")
+    if inputs is None:
+        return 1
+    job, description, original, profile, llm = inputs
+    if not args.demo:
         print("Asking Claude for edits (this can take a minute)...", file=sys.stderr)
     try:
         result = tailor(job, description, original, profile, llm)
@@ -375,11 +396,70 @@ def _cmd_tailor(args: argparse.Namespace) -> int:
     return _make_pdf(path) if args.pdf else 0
 
 
-def _make_pdf(tex: Path) -> int:
-    """Compile one tailored copy. The `.tex` stays whatever happens."""
+def _cmd_cover(args: argparse.Namespace) -> int:
+    """A cover letter draft for one job. This calls Claude (not with --demo)."""
+    folder = Path("resume")
+    config = load_config()
+    inputs = _job_inputs(args, config, folder, "cover")
+    if inputs is None:
+        return 1
+    job, description, original, profile, llm = inputs
+    if profile is None:
+        print("A cover letter needs profile.yaml (your skills and experience).", file=sys.stderr)
+        return 1
+    if not args.demo:
+        print(f"Asking Claude for a draft ({config.models[BEST_AGENT if args.best else COVER_AGENT]}"
+              "; this can take a minute)...", file=sys.stderr)
+    stories = ""
+    if not args.demo:
+        try:
+            stories = (folder / "stories.md").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            print("No resume/stories.md, so the letter has no personal stories. Add true ones "
+                  "there for a more personal letter.", file=sys.stderr)
+        except (OSError, UnicodeError) as exc:
+            print(f"Couldn't read resume/stories.md: {exc}", file=sys.stderr)
+            return 1
+    try:
+        today = DEMO_TODAY.date() if args.demo else datetime.now(config.tz).date()
+        to = [p.strip() for p in (args.to or "").split(",", 1)] + [""]
+        recipient = Recipient(to[0], to[1], args.to_email or "",
+                              tuple(a.strip() for a in (args.address or "").split(";")
+                                    if a.strip()))
+        cover = draft(job, description, original, profile, llm, best=args.best, stories=stories,
+                      today=today, recipient=recipient)
+    except (TailorError, LLMError) as exc:
+        print(f"The draft failed, nothing written: {exc}", file=sys.stderr)
+        return 1
+    print(f"{job.company}: {job.title}\n\n{cover.text}")
+    print(f"{cover.words} words.")
+    if cover.rewritten_for:
+        print("The first draft had problems, so Claude was asked again: "
+              + " ".join(cover.rewritten_for))
+    if cover.flags:
+        print(f"\n## Check before you use it ({len(cover.flags)})")
+        for flag in cover.flags:
+            print(f"- {flag}")
+    if not recipient.name:
+        print("\nAddressed to the hiring team. If the posting names a person, run again with "
+              "--to \"Name, Title\".")
+    print("\nCode checks numbers and names only. Read every sentence: each claim has to be true.")
+    if args.demo or args.dry_run:
+        print("\nNothing written" + (" (demo)." if args.demo else " (dry run)."))
+        if args.pdf:
+            print("--pdf needs a written letter, so no PDF was made.")
+        return 0
+    path = save_cover(folder, job, cover.text, profile.resume_name)
+    print(f"\nWrote {path}.")
+    return _make_pdf(path, original) if args.pdf else 0
+
+
+def _make_pdf(source: Path, resume_tex: str = "") -> int:
+    """Compile one tailored resume (`.tex`) or cover letter (`.md`, in the resume's look).
+    The source file stays whatever happens."""
     print("Compiling the PDF (the first run can take a while)...", file=sys.stderr)
     try:
-        made = compile_pdf(tex)
+        made = compile_letter(source, resume_tex) if source.suffix == ".md" else compile_pdf(source)
     except PdfError as exc:
         print(f"No PDF made. The .tex is kept as it was.\n{exc}", file=sys.stderr)
         return 1
@@ -392,12 +472,21 @@ def _make_pdf(tex: Path) -> int:
 
 
 def _cmd_pdf(args: argparse.Namespace) -> int:
-    """A PDF of a tailored copy that's already in resume/tailored/ (for example after editing)."""
-    tex, folder = Path(args.file).resolve(), Path("resume/tailored").resolve()
-    if tex.parent != folder or tex.suffix != ".tex":
-        print("Give a .tex file inside resume/tailored/.", file=sys.stderr)
+    """A PDF of a tailored resume (.tex) or cover letter (.md) already in resume/tailored/, for
+    example after you edited it."""
+    source, folder = Path(args.file).resolve(), Path("resume/tailored").resolve()
+    if source.parent != folder or source.suffix not in (".tex", ".md"):
+        print("Give a .tex or .md file inside resume/tailored/.", file=sys.stderr)
         return 1
-    return _make_pdf(tex)
+    if source.suffix == ".tex":
+        return _make_pdf(source)
+    try:
+        main = Path("resume") / resume.main_file(Path("resume"))
+        with main.open(encoding="utf-8", newline="") as file:
+            return _make_pdf(source, file.read())
+    except (OSError, UnicodeError, resume.ResumeError) as exc:
+        print(f"Couldn't read the main resume: {exc}", file=sys.stderr)
+        return 1
 
 
 def _cmd_jobs_check(args: argparse.Namespace) -> int:
@@ -916,8 +1005,21 @@ def build_parser() -> argparse.ArgumentParser:
                       help="a text file with the job description (default: read the job's page)")
     tail.add_argument("--pdf", action="store_true", help="also make a PDF of the copy (tectonic)")
     tail.add_argument("--dry-run", action="store_true", help="show the changes without writing")
-    pdf = add("pdf", "make a PDF of a tailored resume in resume/tailored/", _cmd_pdf)
-    pdf.add_argument("file", help="the .tex file")
+    cover = add("cover", "draft a cover letter for one job", _cmd_cover)
+    cover.add_argument("job_id", nargs="?", help="the job's ID or link, as `compass jobs` shows it")
+    cover.add_argument("--description", metavar="FILE",
+                       help="a text file with the job description (default: read the job's page)")
+    cover.add_argument("--to", metavar='"NAME, TITLE"',
+                       help="who the letter goes to, if the posting says (default: hiring team)")
+    cover.add_argument("--to-email", metavar="EMAIL", help="their email, for the address block")
+    cover.add_argument("--address", metavar="LINES",
+                       help="the company's address, lines separated by ';' (default: the job's "
+                            "location)")
+    cover.add_argument("--best", action="store_true", help="use the stronger model (costs more)")
+    cover.add_argument("--pdf", action="store_true", help="also make a PDF, in your resume's look")
+    cover.add_argument("--dry-run", action="store_true", help="show the draft without writing")
+    pdf = add("pdf", "make a PDF of a tailored resume or cover letter", _cmd_pdf)
+    pdf.add_argument("file", help="a .tex or .md file in resume/tailored/")
     gcheck = sub.add_parser("gcal-check", help="count Google Calendar events per day")
     gcheck.set_defaults(func=_cmd_gcal_check)
     lcheck = sub.add_parser("llm-check", help="make one tiny Claude call and show token counts")

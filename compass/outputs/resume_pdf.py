@@ -35,9 +35,9 @@ def _problems(output: str) -> str:
     return "\n".join(lines[:8]) or output.strip()[-400:] or "tectonic gave no details."
 
 
-def compile_pdf(tex: Path, run: Callable = subprocess.run,
-                which: Callable = shutil.which) -> PdfResult:
-    """Compile `tex` into a PDF beside it. Raises `PdfError` with a readable reason."""
+def compile_pdf(tex: Path, run: Callable = subprocess.run, which: Callable = shutil.which,
+                dest: Path | None = None) -> PdfResult:
+    """Compile `tex` into a PDF beside it (or at `dest`). Raises `PdfError` with a reason."""
     if tex.suffix != ".tex" or not tex.is_file():
         raise PdfError(f"{tex} isn't a .tex file.")
     tectonic = which("tectonic")
@@ -57,8 +57,10 @@ def compile_pdf(tex: Path, run: Callable = subprocess.run,
             raise PdfError("LaTeX couldn't compile it:\n" + _problems(
                 (done.stderr or "") + (done.stdout or "")))
         log = Path(work) / f"{tex.stem}.log"
+        # TeX wraps its log at 79 columns, even inside a file name
         found = re.search(r"Output written on .*? \((\d+) pages?",
-                          log.read_text(errors="replace") if log.is_file() else "")
-        out = tex.with_suffix(".pdf")
+                          log.read_text(errors="replace").replace("\n", "") if log.is_file()
+                          else "")
+        out = dest or tex.with_suffix(".pdf")
         shutil.copyfile(made, out)
     return PdfResult(out, int(found[1]) if found else 0)

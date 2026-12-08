@@ -24,5 +24,8 @@ experience:             # short bullets: jobs, projects, education
   - "Teaching assistant for an introductory programming course"
   - "Project: a web app that tracks reading lists (Python, SQLite)"
 
+# Optional: signs cover letters (never sent to Claude)
+# full_name: First Last
+
 # Optional: tailored resumes are saved as <resume_name>_<company>.tex (default "resume")
 # resume_name: first_last_resume
